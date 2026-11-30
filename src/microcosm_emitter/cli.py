@@ -552,7 +552,8 @@ def _add_backfill_arguments(backfill_parser: argparse.ArgumentParser) -> None:
         default=None,
         help="The build's attempt ID, when neither DIR/build.json nor "
         "DIR/rowwise_candidate_manifest.json names one; it must match one they "
-        "name.",
+        "name. Required with --schema or --evidence, when those records are not "
+        "read: an interrupted attempt's request.json records it.",
     )
     backfill_parser.add_argument(
         "--run-id",

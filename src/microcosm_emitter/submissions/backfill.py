@@ -322,9 +322,20 @@ def _reconstruction(options: BackfillOptions) -> MicrocosmRun:
 
 
 def inside_directory(path: Path, directory: Path) -> bool:
-    """Whether ``path`` is ``directory`` or lies beneath it, links resolved."""
-    resolved, resolved_directory = path.resolve(), directory.resolve()
-    return resolved == resolved_directory or resolved_directory in resolved.parents
+    """Whether ``path`` is ``directory`` or lies beneath it.
+
+    Each existing ancestor of the resolved path is compared with
+    ``directory`` as a file, as Microcosm's reconstruction tool does, so
+    neither ``..``, a symbolic link, another letter case on a file system
+    that ignores case, nor another mount of the same directory hides it.
+    """
+    if not directory.is_dir():
+        return False
+    resolved = path.resolve()
+    return any(
+        ancestor.exists() and ancestor.samefile(directory)
+        for ancestor in (resolved, *resolved.parents)
+    )
 
 
 def _read_record(path: Path) -> dict[str, Any]:
@@ -379,11 +390,45 @@ def collector_provenance(options: BackfillOptions) -> dict[str, Any]:
     """Return the submission's provenance, with no Hugging Face location.
 
     The build ID is the one the build's records name, or ``options.build_id``
-    when they name none; a given build ID must match a recorded one. The run
-    ID is ``options.run_id``, by default the build ID, as for a build that
-    was given no staging run ID. Raise ``BackfillRefusedError`` when the
-    build ID is unknown or the records and options disagree.
+    when they name none; a given build ID must match a recorded one. With
+    ``options.schema`` or ``options.evidence``, the records aren't read: an
+    output directory's ``build.json`` describes its last finished attempt,
+    not an interrupted one whose files are elsewhere, so the build ID must
+    be given. The run ID is ``options.run_id``, by default the build ID, as
+    for a build that was given no staging run ID. Raise
+    ``BackfillRefusedError`` when the build ID is unknown or the records and
+    options disagree.
     """
+    if options.schema is not None or options.evidence is not None:
+        build_id = _given_attempt_build_id(options)
+    else:
+        build_id = _recorded_build_id(options)
+    return {
+        "run_id": options.run_id or build_id,
+        "build_id": build_id,
+        "country_code": COUNTRY_CODE,
+        "release": options.release,
+        "huggingface": None,
+    }
+
+
+def _given_attempt_build_id(options: BackfillOptions) -> str:
+    """Return the build ID given for files named outside the build directory."""
+    if options.build_id is None:
+        raise BackfillRefusedError(
+            EXIT_BUILD_UNUSABLE,
+            "--schema or --evidence names files that need not belong to the "
+            f"attempt {options.directory}'s records describe, so those records "
+            "are not read: pass --build-id with the attempt's build ID. An "
+            "interrupted UK build records it in its attempt directory's "
+            "request.json, as attempt.build_id, with its run ID, for --run-id, as "
+            "attempt.run_id. Nothing was submitted.",
+        )
+    return options.build_id
+
+
+def _recorded_build_id(options: BackfillOptions) -> str:
+    """Return the build ID the build directory's records name, or the given one."""
     directory = options.directory
     recorded = recorded_build_ids(directory)
     distinct = sorted(set(recorded.values()))
@@ -412,13 +457,7 @@ def collector_provenance(options: BackfillOptions) -> dict[str, Any]:
         )
     else:
         build_id = options.build_id
-    return {
-        "run_id": options.run_id or build_id,
-        "build_id": build_id,
-        "country_code": COUNTRY_CODE,
-        "release": options.release,
-        "huggingface": None,
-    }
+    return build_id
 
 
 def _file_role(name: str, *, reconstructs: bool) -> str | None:
@@ -668,8 +707,8 @@ def login_problem(origin: str) -> DeliveryResult | None:
 
     Checked before Microcosm's command runs, which can take a while: a given
     collector token, unusable given-token variables, or no Hugging Face
-    login. Whether the collector accepts the login is known only once the
-    submission is sent.
+    login. The collector answers for the login only when it is exchanged,
+    after Microcosm's command runs.
     """
     session = _submitting_session(origin)
     if isinstance(session, DeliveryResult):
