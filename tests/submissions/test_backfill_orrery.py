@@ -28,8 +28,9 @@ BUILD_ID = "uk-dense-f100-s42-20260930T101500Z-1a2b3c4d"
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 UNREACHABLE_COLLECTOR_URL = "http://127.0.0.1:1"
 #: Short enough that a test never waits for a status check, which comes at
-#: the earliest 10 seconds after the last.
-TIMEOUT_SECONDS = "5"
+#: the earliest 10 seconds after the last, and long enough for a loopback
+#: submission on a slow CI machine.
+TIMEOUT_SECONDS = "9"
 SUCCEEDED = ("succeeded", {"processed_by": "orrery-graph"})
 UNUSABLE = (
     "rejected",
@@ -381,6 +382,19 @@ def test_the_reconstruction_tool_runs_without_revision_when_none_is_given(
     assert "--revision" not in run["arguments"]
 
 
+def test_an_evidence_index_without_a_schema_is_refused_before_microcosm_runs(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build = build_before_1144(tmp_path)
+    (build / "execution.evidence.json").write_bytes(b'{"runs": []}')
+
+    exit_code = backfill(build, collector=collector)
+
+    assert exit_code == EXIT_BUILD_UNUSABLE
+    assert "--schema" in capsys.readouterr().err
+    assert microcosm.runs() == []
+
+
 def test_evidence_and_store_are_refused_for_a_build_without_a_schema(
     tmp_path, collector, microcosm, operator_login, capsys
 ):
@@ -698,6 +712,21 @@ def test_keep_inputs_keeps_what_microcosm_wrote(
     )
 
 
+def test_keep_inputs_inside_the_build_directory_is_refused(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build = finished_build(tmp_path)
+
+    exit_code = backfill(
+        build, "--keep-inputs", build / "kept-inputs", collector=collector
+    )
+
+    assert exit_code == EXIT_USAGE_ERROR
+    assert "--keep-inputs" in capsys.readouterr().err
+    assert microcosm.runs() == []
+    assert not (build / "kept-inputs").exists()
+
+
 def test_keep_inputs_naming_an_existing_path_is_refused(
     tmp_path, collector, microcosm, operator_login, capsys
 ):
@@ -813,6 +842,20 @@ def test_a_refused_status_request_leaves_the_final_status_unknown(
     assert captured.out == ""
 
 
+def test_a_submission_another_user_created_is_not_called_unsent(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build = finished_build(tmp_path)
+    collector.create_statuses = [(403, "submission_owned_by_another_user")]
+
+    exit_code = backfill(build, collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED
+    assert "another Hugging Face user" in error
+    assert "nothing was submitted" not in error.lower()
+
+
 def test_a_collector_without_intake_leaves_the_command_unfinished(
     tmp_path, collector, microcosm, operator_login, capsys
 ):
@@ -853,6 +896,8 @@ def test_a_machine_without_a_login_cannot_submit(
     captured = capsys.readouterr()
     assert exit_code == EXIT_MISSING_CREDENTIAL
     assert "HF_TOKEN" in captured.err
+    # The login is checked before Microcosm's command spends its time.
+    assert microcosm.runs() == []
     assert collector.created == []
 
 
@@ -898,8 +943,26 @@ def test_a_given_collector_token_is_named_as_what_stops_the_submission(
     error = capsys.readouterr().err
     assert exit_code == EXIT_MISSING_CREDENTIAL
     assert GIVEN_TOKEN_VARIABLES[0] in error
+    assert "only writes telemetry" in error
     assert "synthetic-telemetry-token" not in error
+    assert microcosm.runs() == []
     assert collector.created == []
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_a_given_collector_token_for_another_collector_is_named(
+    tmp_path, collector, microcosm, monkeypatch, capsys
+):
+    build = finished_build(tmp_path)
+    set_variables(monkeypatch, given_token_variables("https://collector.example"))
+
+    exit_code = backfill(build, collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_MISSING_CREDENTIAL
+    assert "another collector" in error
+    assert "module settings" not in error
+    assert microcosm.runs() == []
 
 
 @pytest.mark.usefixtures("operator_login")
