@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from microcosm_emitter.core.auth import ExchangeFailureResult
+    from microcosm_emitter.submissions.backfill import MicrocosmRun
     from microcosm_emitter.submissions.planning import PlannedSubmission
 
 DISTRIBUTION_NAME = "microcosm-emitter"
@@ -151,8 +152,10 @@ BACKFILL_DESCRIPTION: Final = (
     "final status and prints the receipt as JSON. A build the collector already "
     "has from Hugging Face gets a second Orrery document beside the first, "
     "which becomes the current one. Exits 0 when the submission succeeded, 2 "
-    "for unusable options, 3 without a usable login, 4 when the collector "
-    "refuses the login, 5 when the collector cannot be reached, has no intake or "
+    "for unusable options, 3 without a usable login or while a telemetry-only "
+    "collector token is given in the environment, 4 when the login cannot be "
+    "sent or the collector refuses it, 5 when the collector cannot be reached, "
+    "has no intake or "
     "gives no final status within --timeout, 7 for an unexpected error, 10 when "
     "the build directory gives nothing to submit, 11 when Microcosm's command "
     "cannot run, fails or writes files it never writes, and 12 when the "
@@ -411,27 +414,34 @@ def _microcosm_inputs(
         return error.exit_code
 
 
-def backfill_orrery(
+def _checked_backfill(
     arguments: argparse.Namespace, parser: argparse.ArgumentParser
-) -> int:
-    """Run Microcosm's command for one build and submit what it wrote.
+) -> tuple[MicrocosmRun, dict, str | None] | int:
+    """Check everything that can be checked before Microcosm's command runs.
 
-    Prints the receipt, or with `--dry-run` the planned submission, as JSON on
-    standard output; Microcosm's own output and any failure go to standard
-    error.
+    Returns Microcosm's run, the provenance and the collector origin (``None``
+    for a dry run), or the exit code after one line on standard error; a
+    usage error exits through ``parser``.
     """
     from microcosm_emitter.submissions.backfill import (
         BackfillOptions,
         BackfillRefusedError,
         BackfillUsageError,
         collector_provenance,
-        deliver_to_collector,
+        inside_directory,
+        login_problem,
         microcosm_run,
     )
 
     keep_inputs = arguments.keep_inputs
-    if keep_inputs is not None and os.path.lexists(keep_inputs):
-        parser.error(f"argument --keep-inputs: {keep_inputs} already exists")
+    if keep_inputs is not None:
+        if os.path.lexists(keep_inputs):
+            parser.error(f"argument --keep-inputs: {keep_inputs} already exists")
+        if inside_directory(keep_inputs, arguments.directory):
+            parser.error(
+                f"argument --keep-inputs: {keep_inputs} is inside the build "
+                f"directory {arguments.directory}, which is only read"
+            )
     options = BackfillOptions(
         directory=arguments.directory,
         schema=arguments.schema,
@@ -450,10 +460,32 @@ def backfill_orrery(
     except BackfillRefusedError as error:
         print(error.message, file=sys.stderr)
         return error.exit_code
-    origin = None
-    if not arguments.dry_run:
-        origin = arguments.collector_origin or _collector_origin(None)
-    with _inputs_directory(keep_inputs) as output:
+    if arguments.dry_run:
+        return run, provenance, None
+    origin = arguments.collector_origin or _collector_origin(None)
+    problem = login_problem(origin)
+    if problem is not None:
+        print(problem.message, file=sys.stderr)
+        return problem.exit_code
+    return run, provenance, origin
+
+
+def backfill_orrery(
+    arguments: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    """Run Microcosm's command for one build and submit what it wrote.
+
+    Prints the receipt, or with `--dry-run` the planned submission, as JSON on
+    standard output; Microcosm's own output and any failure go to standard
+    error.
+    """
+    from microcosm_emitter.submissions.backfill import deliver_to_collector
+
+    checked = _checked_backfill(arguments, parser)
+    if isinstance(checked, int):
+        return checked
+    run, provenance, origin = checked
+    with _inputs_directory(arguments.keep_inputs) as output:
         planned = _microcosm_inputs(
             run.command(arguments.python, output),
             output,
@@ -548,8 +580,8 @@ def _add_backfill_arguments(backfill_parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         metavar="DIR",
-        help="A new directory for what Microcosm writes, kept after the command; "
-        "by default a temporary directory removed at exit.",
+        help="A new directory outside DIR for what Microcosm writes, kept after "
+        "the command; by default a temporary directory removed at exit.",
     )
     backfill_parser.add_argument(
         "--dry-run",

@@ -47,16 +47,19 @@ from microcosm_emitter.core.auth import (
     CollectorSession,
     GivenCollectorTokenError,
     UnreadableLoginError,
+    huggingface_token,
 )
 from microcosm_emitter.core.constants import (
     COLLECTOR_TOKEN_EXPIRES_AT_VARIABLE,
     COLLECTOR_TOKEN_ORIGIN_VARIABLE,
     COLLECTOR_TOKEN_VARIABLE,
+    GIVEN_TOKEN_ORIGIN_ERROR,
 )
 from microcosm_emitter.huggingface.service.queue import sha256_file
 from microcosm_emitter.submissions.client import (
     CREDENTIAL_MISSING,
     CREDENTIAL_REJECTED,
+    OWNED_BY_ANOTHER_USER,
     SUBMIT_SCOPE,
     CollectorSubmissionClient,
 )
@@ -131,6 +134,12 @@ UNREADABLE_LOGIN_MESSAGE: Final = (
     "The Hugging Face login saved by `hf auth login` could not be read "
     "({error_type}), and neither HF_TOKEN nor HUGGINGFACE_TOKEN is set; nothing "
     "was submitted."
+)
+#: The 403 a second Hugging Face user gets for a submission another created.
+OWNED_BY_ANOTHER_USER_MESSAGE: Final = (
+    "If another Hugging Face user already created the same submission "
+    "(submission_owned_by_another_user), it exists and only that user can "
+    "follow it: run the command again with that user's login."
 )
 REJECTED_CREDENTIAL_MESSAGE: Final = (
     "The Hugging Face credential cannot be sent as a bearer token (it holds a "
@@ -297,10 +306,25 @@ def _reconstruction(options: BackfillOptions) -> MicrocosmRun:
                 "--schema as well for a build whose schema is elsewhere."
             )
             raise BackfillUsageError(error_message)
+    if os.path.lexists(options.directory / EVIDENCE_INDEX_NAME):
+        # Microcosm's reconstruction tool refuses a build that recorded
+        # execution evidence: its schema is somewhere else.
+        raise BackfillRefusedError(
+            EXIT_BUILD_UNUSABLE,
+            f"{options.directory} has {EVIDENCE_INDEX_NAME} but no {SCHEMA_NAME}; "
+            "pass --schema with the build's schema, which an interrupted build "
+            "keeps in its attempt directory. Nothing was submitted.",
+        )
     arguments = ["--build", str(options.directory.absolute())]
     if options.revision is not None:
         arguments += ["--revision", options.revision]
     return MicrocosmRun(RECONSTRUCTION_MODULE, tuple(arguments), reconstructs=True)
+
+
+def inside_directory(path: Path, directory: Path) -> bool:
+    """Whether ``path`` is ``directory`` or lies beneath it, links resolved."""
+    resolved, resolved_directory = path.resolve(), directory.resolve()
+    return resolved == resolved_directory or resolved_directory in resolved.parents
 
 
 def _read_record(path: Path) -> dict[str, Any]:
@@ -586,10 +610,10 @@ def _refused(error_code: str | None) -> DeliveryResult:
     """Return the result of a submission the collector refused for good."""
     if error_code == CREDENTIAL_REJECTED:
         return DeliveryResult(EXIT_REJECTED_CREDENTIAL, REJECTED_CREDENTIAL_MESSAGE)
-    return DeliveryResult(
-        EXIT_SUBMISSION_NOT_SUCCEEDED,
-        f"The submission was refused ({error_code}); nothing was submitted.",
-    )
+    message = f"The submission was refused ({error_code}) and not completed."
+    if error_code == OWNED_BY_ANOTHER_USER:
+        message = f"{message} {OWNED_BY_ANOTHER_USER_MESSAGE}"
+    return DeliveryResult(EXIT_SUBMISSION_NOT_SUCCEEDED, message)
 
 
 def _timed_out(
@@ -599,8 +623,8 @@ def _timed_out(
     if submission_id is None:
         message = (
             f"The collector has not taken the submission ({last}), and the next "
-            f"attempt would come after the --timeout of {timeout:g} seconds. "
-            "Nothing was submitted; run the command again later."
+            f"attempt would come after the --timeout of {timeout:g} seconds. The "
+            "submission was not completed; run the command again later."
         )
     else:
         message = (
@@ -610,7 +634,56 @@ def _timed_out(
             "waiting: with the same Microcosm checkout it sends the same "
             "submission."
         )
+    if last == OWNED_BY_ANOTHER_USER:
+        message = (
+            f"{message} Another Hugging Face user created this submission, so "
+            "only that user's login can read its status."
+        )
     return DeliveryResult(EXIT_COLLECTOR_UNAVAILABLE, message)
+
+
+def _submitting_session(origin: str) -> CollectorSession | DeliveryResult:
+    """Return a session that exchanges the Hugging Face login for submitting.
+
+    A collector token given in the environment only writes telemetry, and
+    while one is given the session never uses the login, so that, or given
+    variables that cannot be used, is a result that ends the command.
+    """
+    try:
+        session = CollectorSession(origin, scope=SUBMIT_SCOPE)
+    except GivenCollectorTokenError as error:
+        reason = str(error)
+        if reason == GIVEN_TOKEN_ORIGIN_ERROR:
+            reason = f"{COLLECTOR_TOKEN_ORIGIN_VARIABLE} names another collector"
+        return DeliveryResult(
+            EXIT_MISSING_CREDENTIAL, UNUSABLE_GIVEN_TOKEN_MESSAGE.format(reason=reason)
+        )
+    if session.given_token is not None:
+        return DeliveryResult(EXIT_MISSING_CREDENTIAL, GIVEN_TOKEN_MESSAGE)
+    return session
+
+
+def login_problem(origin: str) -> DeliveryResult | None:
+    """Return why this machine cannot submit to ``origin``, or ``None``.
+
+    Checked before Microcosm's command runs, which can take a while: a given
+    collector token, unusable given-token variables, or no Hugging Face
+    login. Whether the collector accepts the login is known only once the
+    submission is sent.
+    """
+    session = _submitting_session(origin)
+    if isinstance(session, DeliveryResult):
+        return session
+    try:
+        credential = huggingface_token()
+    except UnreadableLoginError as error:
+        return DeliveryResult(
+            EXIT_MISSING_CREDENTIAL,
+            UNREADABLE_LOGIN_MESSAGE.format(error_type=error.error_type),
+        )
+    if not credential:
+        return DeliveryResult(EXIT_MISSING_CREDENTIAL, MISSING_CREDENTIAL_MESSAGE)
+    return None
 
 
 def deliver_to_collector(
@@ -625,14 +698,9 @@ def deliver_to_collector(
     ``loopback_uploads`` accepts signed upload URLs on a loopback host, for a
     development collector.
     """
-    try:
-        session = CollectorSession(origin, scope=SUBMIT_SCOPE)
-    except GivenCollectorTokenError as error:
-        return DeliveryResult(
-            EXIT_MISSING_CREDENTIAL, UNUSABLE_GIVEN_TOKEN_MESSAGE.format(reason=error)
-        )
-    if session.given_token is not None:
-        return DeliveryResult(EXIT_MISSING_CREDENTIAL, GIVEN_TOKEN_MESSAGE)
+    session = _submitting_session(origin)
+    if isinstance(session, DeliveryResult):
+        return session
     client = CollectorSubmissionClient(
         origin,
         credential=session.credential,
