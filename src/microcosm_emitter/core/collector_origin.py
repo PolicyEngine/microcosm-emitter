@@ -72,8 +72,9 @@ def same_collector_origins(origin: str) -> frozenset[str]:
 def configured_collector_origin(configuration: Mapping[str, Any]) -> str:
     """Return the origin a module's configuration selects.
 
-    An empty or null setting counts as unset, as the Orrery and Hugging Face
-    modules already did for ``development_collector_url``.
+    An empty or null setting counts as unset, as the Hugging Face module, and
+    the Orrery module of emitters before 0.20.0, already did for
+    ``development_collector_url``.
     """
     return resolve_collector_origin(
         development_collector_url=(

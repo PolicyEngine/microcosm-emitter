@@ -1,4 +1,4 @@
-"""HF-to-collector session shared by telemetry and graph publication.
+"""HF-to-collector session shared by telemetry and collector submissions.
 
 An emitter without a Hugging Face credential, such as one in a Modal
 container, can be given a telemetry-only collector token instead, through
@@ -402,8 +402,8 @@ def _exchange_answer(
 #: ``unsendable`` is a Hugging Face credential that was not sent, because it
 #: contains characters that cannot be sent as a bearer token. The telemetry
 #: module and collector submissions handle it as ``rejected``, the collector's
-#: answer before the emitter checked credentials; the Orrery module's jobs
-#: record it as ``credential_unsendable``.
+#: answer before the emitter checked credentials. (Emitters before 0.20.0 had
+#: an Orrery module, whose jobs recorded it as ``credential_unsendable``.)
 SessionResult = Literal[
     "ok",
     "missing",
@@ -455,9 +455,8 @@ class CollectorSession:
     telemetry, so a session for any other scope has no credential
     (``missing``). It is sent only to ``origin``, the collector it was
     obtained from: for a caller that sends its credential to another
-    ``destination``, such as the Orrery module's publication origin, the
-    session withholds it on purpose (``withheld_from_destination``, which
-    Orrery's jobs record as ``credential_withheld_from_destination``);
+    ``destination``, as the Orrery module of emitters before 0.20.0 did, the
+    session withholds it on purpose (``withheld_from_destination``);
     ``destination`` matters only for a given token. It cannot be renewed:
     from ``TOKEN_REFRESH_MARGIN_SECONDS`` before it expires, or after
     ``invalidate()`` (a 401), the session answers ``token_expired`` or

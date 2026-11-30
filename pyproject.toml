@@ -19,12 +19,10 @@ Source = "https://github.com/PolicyEngine/microcosm-emitter"
 
 [project.entry-points."microcosm.emitter.modules"]
 telemetry = "microcosm_emitter.telemetry.service:create_module"
-orrery = "microcosm_emitter.orrery.service:create_module"
 huggingface = "microcosm_emitter.huggingface.service:create_module"
 
 [project.scripts]
 microcosm-emitter = "microcosm_emitter.cli:main"
-microcosm-emitter-publish-graph = "microcosm_emitter.orrery.cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -150,8 +148,11 @@ known-first-party = ["microcosm_emitter", "microcosm_emitter_interface"]
 # create_module runs, the Hub client's HfApi and CommitOperationAdd are
 # imported only by the functions in huggingface/service/hub.py that build them,
 # and the CLI imports the host's entry point only for `microcosm-emitter host`,
-# the event queue file reader only for `microcosm-emitter status` and the
-# backfill module only for `microcosm-emitter backfill-orrery`.
+# the event queue file reader only for `microcosm-emitter status`, the
+# backfill module only for `microcosm-emitter backfill-orrery`, and the queued
+# graph module only for `microcosm-emitter resubmit-queued-graphs`, which
+# imports the backfill module and the event queue file reader only in the
+# functions that use them.
 # Ruff's PLC0415 accepts in-function imports of these without a suppression. A
 # module belongs here only if no application module imports it at module level.
 banned-module-level-imports = [
@@ -160,6 +161,7 @@ banned-module-level-imports = [
     "microcosm_emitter.host.__main__",
     "microcosm_emitter.huggingface.service.module",
     "microcosm_emitter.submissions.backfill",
+    "microcosm_emitter.submissions.queued_graphs",
     "microcosm_emitter.telemetry.service.module",
     "microcosm_emitter.telemetry.service.run_status",
 ]

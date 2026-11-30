@@ -10,7 +10,6 @@ import psutil
 import pytest
 
 from microcosm_emitter.host.launcher import start_services
-from microcosm_emitter.orrery.client import GraphPublicationClient
 from microcosm_emitter.telemetry.client import LocalTelemetryEmitter, TelemetryRun
 from microcosm_emitter.telemetry.service.spool import EventSpool
 
@@ -137,7 +136,7 @@ def test_simultaneous_builds_share_queue_without_auth_or_uploads(tmp_path, colle
 
 @pytest.mark.parametrize("outcome", ["complete", "fail", "block"])
 @pytest.mark.parametrize("export_fails", [False, True])
-def test_finished_telemetry_keeps_shared_graph_process_until_outer_cleanup(
+def test_finished_telemetry_keeps_the_shared_process_until_outer_cleanup(
     tmp_path,
     outcome,
     export_fails,
@@ -152,10 +151,10 @@ def test_finished_telemetry_keeps_shared_graph_process_until_outer_cleanup(
                 "heartbeat_seconds": 0.001,
                 "development_collector_url": "http://127.0.0.1:1",
             },
-            "orrery": {
-                "spool_path": str(path),
-                "development_collector_url": "http://127.0.0.1:1",
-                "publication_origin": "http://127.0.0.1:1",
+            # A build's other module keeps the shared emitter running after
+            # its telemetry finishes, until outer cleanup closes it.
+            "huggingface": {
+                "handover_database_path": str(tmp_path / "combined.handovers.sqlite3")
             },
         }
     )
@@ -165,10 +164,6 @@ def test_finished_telemetry_keeps_shared_graph_process_until_outer_cleanup(
         handle=handle,
         close_service_on_finish=False,
     )
-    graph = GraphPublicationClient(handle.client.for_module("orrery"))
-    directory = tmp_path / "graph"
-    directory.mkdir()
-    (directory / "graph.orrery.json").write_text('{"nodes":[]}')
     expectation = (
         pytest.raises(RuntimeError, match="synthetic export")
         if export_fails
@@ -186,16 +181,11 @@ def test_finished_telemetry_keeps_shared_graph_process_until_outer_cleanup(
             assert emitter.available
             assert handle.process.poll() is None
             handle.client.ping()
-            inventory = graph.inventory(directory, {"graph.orrery.json": "graph"})
-            assert inventory is not None
-            assert graph.enqueue(directory, inventory)["status"] == "pending"
-            assert graph.receipt(inventory["publication_id"])["status"] == "pending"
             emitter.stage("after-finish")
             if export_fails:
                 error_message = "synthetic export"
                 raise RuntimeError(error_message)
         finally:
-            graph.close()
             emitter.close()
             emitter.close()
             assert handle.process.wait(timeout=20) == 0

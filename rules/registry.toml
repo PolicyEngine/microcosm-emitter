@@ -85,7 +85,6 @@ extra_guard_tests = [
   "tests/interface/test_host_protocol.py::test_every_host_fixture_has_a_test_that_sends_it",
   "tests/interface/test_in_process_clients.py::test_every_telemetry_message_fixture_has_an_in_process_call",
   "tests/interface/test_in_process_clients.py::test_in_process_clients_reuse_the_interface_definitions",
-  "tests/orrery/test_client.py::test_graph_adapter_never_imports_persistence_or_auth",
   "tests/test_collector_origin.py::test_every_trusted_origin_is_a_bare_https_origin",
 ]
 
@@ -107,7 +106,7 @@ shellcheck_baseline = "rules/baselines/ci-shellcheck.txt"
 [[rule]]
 id = "emitter.boundaries.host-imports-no-domain-code"
 category = "boundaries"
-statement = "The generic runtime, microcosm_emitter.host, imports no telemetry, Orrery, database or authentication code, no Microcosm, SQLAlchemy, Alembic or Hugging Face Hub module, and not the interface package."
+statement = "The generic runtime, microcosm_emitter.host, imports no telemetry, database or authentication code, no Microcosm, SQLAlchemy, Alembic or Hugging Face Hub module, and not the interface package."
 rationale = "README.md"
 scope = ["src/microcosm_emitter/host/**/*.py"]
 tier = "mechanical"
@@ -145,26 +144,6 @@ job = "tests"
 invocation = 'pytest -m "not collector"'
 
 [[rule]]
-id = "emitter.boundaries.graph-adapter-imports-no-service-code"
-category = "boundaries"
-statement = "Graph adapters, the Orrery client and its contracts, import no service, database, authentication or HTTP code: inventory hashing, durable enqueue, receipt lookup and retries run in the separate local emitter service, and the client never falls back to writing the database directly."
-rationale = "README.md"
-scope = ["src/microcosm_emitter/orrery/client.py", "src/microcosm_emitter/orrery/contracts.py"]
-tier = "mechanical"
-status = "enforced"
-autofix = false
-[rule.enforcer]
-kind = "pytest"
-nodes = [
-  "tests/test_boundaries.py::test_graph_client_has_no_service_database_auth_or_http_imports",
-  "tests/orrery/test_client.py::test_graph_adapter_never_imports_persistence_or_auth",
-]
-[[rule.ci]]
-workflow = ".github/workflows/ci.yml"
-job = "tests"
-invocation = 'pytest -m "not collector"'
-
-[[rule]]
 id = "emitter.boundaries.interface-imports-only-the-standard-library"
 category = "boundaries"
 statement = "The interface package imports only the standard library and itself, and importing it loads no microcosm_emitter module."
@@ -187,7 +166,7 @@ invocation = 'pytest -m "not collector"'
 [[rule]]
 id = "emitter.boundaries.shared-definitions-written-once"
 category = "boundaries"
-statement = "What both packages use is defined once: the emitter's in-process clients reuse the interface's TelemetryRun, wire_value, Orrery publication types and default_spool_path rather than copies, and each hand-over failure code, command exit code and limit the packages share is assigned at module level exactly once across both."
+statement = "What both packages use is defined once: the emitter's in-process clients reuse the interface's TelemetryRun, wire_value and default_spool_path rather than copies, and each hand-over failure code, command exit code and limit the packages share is assigned at module level exactly once across both."
 rationale = "packages/microcosm-emitter-interface/README.md"
 scope = ["src/microcosm_emitter/**/*.py", "packages/microcosm-emitter-interface/src/**/*.py"]
 tier = "mechanical"
@@ -277,7 +256,7 @@ kind = "none"
 [[rule]]
 id = "emitter.distributions.exactly-two-at-one-version"
 category = "distributions"
-statement = "The repository publishes exactly two distributions, always together and at one version: microcosm-emitter, which installs the generic host and its required telemetry with no extras, and the dependency-free microcosm-emitter-interface, which microcosm-emitter==X requires at ==X; there are no standalone telemetry packages, optional telemetry installs or further distributions."
+statement = "The repository publishes exactly two distributions, always together and at one version: microcosm-emitter, which installs the generic host and its required telemetry with no extras, and the dependency-free microcosm-emitter-interface, which microcosm-emitter==X requires at ==X; there are no standalone telemetry packages, optional telemetry installs or further distributions. Since 0.20.0 microcosm-emitter installs no Orrery module and no command but microcosm-emitter."
 rationale = "README.md"
 scope = ["pyproject.toml", "packages/*/pyproject.toml"]
 tier = "mechanical"
@@ -290,6 +269,7 @@ nodes = [
   "tests/test_package_names.py::test_interface_is_the_only_other_distribution_and_has_no_dependencies",
   "tests/test_package_names.py::test_installed_distribution_includes_host_telemetry_and_migrations",
   "tests/test_package_names.py::test_installed_distribution_provides_the_emitter_command",
+  "tests/test_package_names.py::test_installed_distribution_has_no_graph_upload_command",
 ]
 [[rule.ci]]
 workflow = ".github/workflows/ci.yml"
@@ -324,7 +304,7 @@ invocation = 'pytest -m "not collector"'
 [[rule]]
 id = "emitter.distributions.artifacts-verified"
 category = "distributions"
-statement = "Every pull request builds both distributions, each wheel from its source archive, and checks them: twine check --strict passes; tools/check-installed.py finds one wheel and one source archive per distribution, refuses a source archive holding the rules tool, and installs the wheels into two clean environments outside the checkout without Hugging Face credentials; in the emitter's, Microcosm is absent, the project URL is the repository, importing the host and the Orrery client loads no database, Hugging Face, telemetry or service module, and telemetry-only, graph-only, combined and failing services start and record their events and graph jobs in an event queue database at Alembic revision 20261008_02; in a build's, which holds only the interface, the interface has no requirements and ships its protocol fixtures, and the installed emitter it starts reports the interface's version and the telemetry, Orrery and Hugging Face modules, accepts telemetry, an Orrery hand-over and a run-file staging request, and exits with status 0, after which the interface's version call reports the interface's version and protocol version 1 and its status call lists the run the build recorded."
+statement = "Every pull request builds both distributions, each wheel from its source archive, and checks them: twine check --strict passes; tools/check-installed.py finds one wheel and one source archive per distribution, refuses a source archive holding the rules tool, and installs the wheels into two clean environments outside the checkout without Hugging Face credentials; in the emitter's, Microcosm is absent, the project URL is the repository, importing the host loads no database, Hugging Face or telemetry module, the emitter has no Orrery module, and telemetry-only, combined (telemetry with the Hugging Face module, which creates its hand-over database) and failing services start and record their events in an event queue database at Alembic revision 20261008_02; in a build's, which holds only the interface, the interface has no requirements and ships its protocol fixtures, and the installed emitter it starts, asked for the telemetry, Orrery and Hugging Face modules, reports the interface's version and the telemetry and Hugging Face modules, accepts telemetry and a run-file staging request, answers the interface's Orrery calls as unavailable, and exits with status 0, after which the interface's version call reports the interface's version and protocol version 1 and its status call lists the run the build recorded."
 rationale = "README.md#publication"
 scope = ["tools/check-artifacts.sh", "tools/check-installed.py", "tools/installed-smoke.py", "tools/installed-interface-smoke.py"]
 tier = "mechanical"
@@ -484,7 +464,7 @@ invocation = 'pytest -m "not collector"'
 [[rule]]
 id = "emitter.protocol.every-fixture-sent-and-answered"
 category = "protocol"
-statement = "Every protocol fixture has an interface test that produces it, from a typed call, a module configuration or a host request, and this emitter answers each one: the telemetry, Orrery and Hugging Face modules handle their message and query fixtures, the installed command starts from the launch fixture and answers hello with at least the recorded keys, and the host routes each envelope fixture to its module."
+statement = "Every protocol fixture has an interface test that produces it, from a typed call, a module configuration or a host request, and this emitter answers each one: the telemetry and Hugging Face modules handle their message and query fixtures; the installed command, which since 0.20.0 has no Orrery module, starts without it from the Orrery configuration fixture and refuses each Orrery query fixture as a query to a module it did not load; it starts from the launch fixture's recorded arguments, whose standard input names only the Orrery module, once the Hugging Face module is added; and it answers hello with at least the recorded keys, and the host routes each envelope fixture to its module."
 rationale = "packages/microcosm-emitter-interface/README.md#compatibility"
 scope = ["packages/microcosm-emitter-interface/src/microcosm_emitter_interface/fixtures/protocol-v1/*.json"]
 tier = "mechanical"
@@ -497,7 +477,7 @@ nodes = [
   "tests/interface/test_host_protocol.py::test_every_host_fixture_has_a_test_that_sends_it",
   "tests/interface/test_in_process_clients.py::test_every_telemetry_message_fixture_has_an_in_process_call",
   "tests/interface/test_protocol_fixtures.py::test_telemetry_module_records_each_message_fixture",
-  "tests/interface/test_protocol_fixtures.py::test_orrery_module_answers_each_query_fixture_in_order",
+  "tests/interface/test_protocol_fixtures.py::test_installed_command_skips_the_orrery_module_and_refuses_its_queries",
   "tests/interface/test_protocol_fixtures.py::test_hugging_face_module_answers_each_query_fixture_in_order",
   "tests/interface/test_protocol_fixtures.py::test_hugging_face_module_starts_submissions_from_the_switch_fixture",
   "tests/interface/test_protocol_fixtures.py::test_installed_command_answers_the_hello_fixture",
@@ -578,7 +558,7 @@ invocation = 'pytest -m "not collector"'
 [[rule]]
 id = "emitter.tests.real-migrations-synthetic-credentials"
 category = "tests"
-statement = "Tests use temporary databases created through real migrations, synthetic credentials and loopback network services, and contact no hosted collector through any client, including the HTTP clients of the submissions client and the Orrery queue, which tests/conftest.py does not intercept."
+statement = "Tests use temporary databases created through real migrations, synthetic credentials and loopback network services, and contact no hosted collector through any client, including the HTTP client of the submissions client, which tests/conftest.py does not intercept."
 rationale = "README.md#development"
 scope = ["tests/**/*.py"]
 tier = "mechanical"
@@ -744,7 +724,7 @@ invocation = "tools/check-quality.sh"
 [[rule]]
 id = "emitter.quality.backfill-runs-microcosm-ruff-exemption"
 category = "quality"
-statement = "microcosm_emitter.cli, which runs as a command-line program, may start another program (S603), for `microcosm-emitter backfill-orrery`, which runs Microcosm's command with the Python interpreter its --python option names and never uses a shell; apart from this and printing its output (T201, rule emitter.quality.program-ruff-exemptions), every Ruff rule applies to it."
+statement = "microcosm_emitter.cli, which runs as a command-line program, may start another program (S603), for `microcosm-emitter backfill-orrery` and `microcosm-emitter resubmit-queued-graphs`, which run Microcosm's command with the Python interpreter their --python option names and never use a shell; apart from this and printing its output (T201, rule emitter.quality.program-ruff-exemptions), every Ruff rule applies to it."
 rationale = "docs/engineering/skills/rules-registry.md#file-level-exceptions"
 scope = ["src/microcosm_emitter/cli.py"]
 tier = "mechanical"
@@ -834,7 +814,7 @@ job = "rules"
 invocation = "run_quality_guards.py"
 [rule.baseline]
 file = "rules/baselines/noqa-comments.txt"
-count = 140
+count = 129
 [rule.downgrade]
 reason = "The rule starts ratcheted with the 140 inline # noqa comments the Ruff fixes kept, each with its reason, rather than enforced at zero."
 issue = 74

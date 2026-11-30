@@ -2,7 +2,8 @@
 
 The emitter keeps two SQLite databases, each with its own migration history:
 
-- the **spool database** (telemetry events and graph publication jobs). Every
+- the **spool database** (telemetry events, and the graph upload jobs that
+  emitters before 0.20.0 queued, which ``resubmit-queued-graphs`` reads). Every
   emitter on a machine shares it, including the released emitters that
   Microcosm builds pin, and those refuse a revision they don't know. Its
   history must stay at revisions that released emitters ship until they are

@@ -1,18 +1,17 @@
 """The emitter's in-process clients share the interface's definitions.
 
-`microcosm_emitter.telemetry.client` and `microcosm_emitter.orrery.client`
-build their messages, run identity, receipts and value conversion with the
-interface's code, so the two kinds of client send the same messages and handle
-unconvertible arguments the same way: they report failure, never raise.
+`microcosm_emitter.telemetry.client` builds its messages, run identity and
+value conversion with the interface's code, so the two kinds of client send
+the same messages and handle unconvertible arguments the same way: they
+report failure, never raise. The emitter's event queue file reader finds the
+default file with the interface's ``default_spool_path``.
 """
 
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-import microcosm_emitter_interface.orrery as interface_orrery
 import microcosm_emitter_interface.serialization as interface_serialization
 import microcosm_emitter_interface.telemetry as interface_telemetry
 from microcosm_emitter_interface.protocol_fixtures import materialize, protocol_fixtures
@@ -25,34 +24,16 @@ class MultiElementArray:
         raise ValueError(error_message)
 
 
-class UnresolvablePath:
-    def __fspath__(self):
-        error_message = "synthetic unresolvable path"
-        raise OSError(error_message)
-
-    def resolve(self):
-        error_message = "synthetic unresolvable path"
-        raise OSError(error_message)
-
-
 def test_in_process_clients_reuse_the_interface_definitions():
-    from microcosm_emitter.orrery import client as orrery_client
-    from microcosm_emitter.orrery import contracts as orrery_contracts
     from microcosm_emitter.telemetry import client as telemetry_client
     from microcosm_emitter.telemetry import serialization
+    from microcosm_emitter.telemetry.service import run_status
 
     assert serialization.wire_value is interface_serialization.wire_value
     assert telemetry_client.TelemetryRun is interface_telemetry.TelemetryRun
-    for name in (
-        "PublicationFileRole",
-        "PublicationFile",
-        "PublicationInventory",
-        "PublicationReceipt",
-    ):
-        assert getattr(orrery_contracts, name) is getattr(interface_orrery, name)
     from microcosm_emitter_interface import default_spool_path
 
-    assert orrery_client.default_spool_path is default_spool_path
+    assert run_status.default_spool_path is default_spool_path
 
 
 class RecordingTelemetryTransport:
@@ -153,92 +134,3 @@ def test_in_process_telemetry_reports_unconvertible_arguments(capsys):
     emitter.block(phase="preflight", blocking_gate_ids=MultiElementArray())
     assert transport.requests == []
     assert capsys.readouterr().err.count("could not be queued") == 1
-
-
-class RecordingGraphTransport:
-    def __init__(self, answer: Callable[[dict[str, Any]], dict[str, Any]]):
-        self.answer = answer
-        self.requests: list[dict[str, Any]] = []
-
-    def request(self, message, *, timeout=None):
-        self.requests.append(dict(message))
-        return self.answer(dict(message))
-
-    def close(self):
-        pass
-
-
-def test_in_process_orrery_client_reports_unconvertible_arguments():
-    from microcosm_emitter.orrery.client import GraphPublicationClient
-
-    transport = RecordingGraphTransport(lambda message: {"receipt": None})
-    client = GraphPublicationClient(transport)
-    assert client.inventory(UnresolvablePath(), {"graph.json": "graph"}) is None
-    receipt = client.enqueue(
-        UnresolvablePath(),
-        {"version": 1, "publication_id": "fixture-publication", "files": []},
-    )
-    assert receipt["status"] == "failed"
-    assert receipt["publication_id"] == "fixture-publication"
-    assert receipt["error_code"] == "invalid_arguments"
-    missing_identifier = client.enqueue(Path("/tmp"), {"version": 1, "files": []})
-    assert missing_identifier["status"] == "failed"
-    assert missing_identifier["publication_id"] is None
-    assert transport.requests == []
-
-
-def test_in_process_orrery_client_reports_an_unexpected_transport_error():
-    from microcosm_emitter.orrery.client import GraphPublicationClient
-
-    def unexpected(message):
-        error_message = "synthetic"
-        raise RecursionError(error_message)
-
-    client = GraphPublicationClient(RecordingGraphTransport(unexpected))
-    receipt = client.receipt("fixture-publication")
-    assert receipt["status"] == "failed"
-    assert receipt["error_code"] == "local_service_unavailable"
-
-
-def test_in_process_orrery_client_sends_the_recorded_queries(tmp_path):
-    from microcosm_emitter.orrery.client import GraphPublicationClient
-
-    fixtures = {
-        fixture.name: fixture
-        for fixture in protocol_fixtures()
-        if fixture.module == "orrery" and fixture.kind == "query"
-    }
-    directory = tmp_path / "inputs"
-    inventory = materialize(
-        fixtures["orrery-enqueue"], directory=directory, spool_path=tmp_path
-    )["inventory"]
-    transport = RecordingGraphTransport(
-        lambda message: {
-            "receipt": {
-                "version": 1,
-                "publication_id": "fixture-publication",
-                "status": "pending",
-                "error_code": None,
-                "attempts": 1,
-            }
-        }
-    )
-    client = GraphPublicationClient(transport)
-    client.inventory(
-        directory,
-        {"graph.orrery.json": "graph", "graph.schema.json": "schema"},
-        publication_id="fixture-publication",
-    )
-    client.enqueue(directory, inventory)
-    client.receipt("fixture-publication")
-    client.retry("fixture-publication")
-    expected = [
-        materialize(fixtures[name], directory=directory.resolve(), spool_path=tmp_path)
-        for name in (
-            "orrery-inventory",
-            "orrery-enqueue",
-            "orrery-receipt",
-            "orrery-retry",
-        )
-    ]
-    assert transport.requests == expected

@@ -263,7 +263,7 @@ class HuggingFaceModule:
             self.delivery.warn_once("collector", COLLECTOR_WORKER_ERROR_MESSAGE)
 
     def _collector_delivery(self, queue: HandoverQueue) -> CollectorSubmissionDelivery:
-        # The same origin the telemetry and Orrery modules resolve; an
+        # The same origin the telemetry module resolves; an
         # untrusted origin raises ValueError, which turns submissions off.
         origin = configured_collector_origin(self.configuration)
         development_url = self.configuration.get(DEVELOPMENT_COLLECTOR_URL_SETTING)

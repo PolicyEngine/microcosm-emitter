@@ -21,6 +21,10 @@ runs Microcosm's command for the build with the interpreter `--python`
 names, submits what that command wrote to the collector with no Hugging
 Face location, and waits for the collector's final status
 (`microcosm_emitter.submissions.backfill`).
+
+`microcosm-emitter resubmit-queued-graphs` re-submits graph uploads queued for
+microcosm-runs before 0.20.0 to the collector in the same way
+(`microcosm_emitter.submissions.queued_graphs`).
 """
 
 from __future__ import annotations
@@ -46,6 +50,11 @@ from microcosm_emitter.compatibility import (
     VersionReport,
 )
 from microcosm_emitter.core.constants import TELEMETRY_SCOPE
+from microcosm_emitter.submissions.queued_graph_options import (
+    RESUBMIT_DESCRIPTION,
+    RESUBMIT_HELP,
+    add_resubmit_arguments,
+)
 from microcosm_emitter_interface.commands import (
     EXIT_COLLECTOR_UNAVAILABLE,
     EXIT_LIFETIME_UNSUPPORTED,
@@ -163,6 +172,19 @@ BACKFILL_DESCRIPTION: Final = (
     "rejects or fails it. Running it again with the same Microcosm checkout "
     "sends the same submission; a reconstructed schema records the checkout's "
     "commit, so after the checkout changes it is a new submission."
+)
+#: The same for `resubmit-queued-graphs`; a job not yet recorded stays pending.
+RESUBMIT_UNEXPECTED_FAILURE: Final = (
+    "Not every queued graph upload was handled: an unexpected {error_type} "
+    "occurred, and jobs not yet recorded stay pending. Its details are not "
+    "printed, because they can contain the credential."
+)
+EVENT_QUEUE_FILE_HELP: Final = (
+    "The event queue file. Without it, the default path for this process's "
+    "environment: $XDG_CACHE_HOME/microcosm/telemetry/events.sqlite3, or "
+    "~/.cache/microcosm/telemetry/events.sqlite3 when XDG_CACHE_HOME is unset "
+    "or blank. That is a build's file only when the build passed its emitter "
+    "no path and ran with the same environment."
 )
 #: `status` exits other than with 0 and argparse's 2 with one line for
 #: standard error: no file exists at the path it reads
@@ -336,6 +358,69 @@ def status(arguments: argparse.Namespace) -> int:
         return EXIT_UNUSABLE_EVENT_QUEUE_FILE
     print(json.dumps({"runs": runs}))
     return 0
+
+
+def _relay_microcosm(command: list[str]) -> subprocess.CompletedProcess[str] | OSError:
+    """Run Microcosm's command and relay its output to standard error."""
+    completed = _run_microcosm(command)
+    if not isinstance(completed, OSError):
+        for relayed in (completed.stdout, completed.stderr):
+            if relayed:
+                print(relayed.rstrip("\n"), file=sys.stderr)
+    return completed
+
+
+def resubmit_queued_graphs(
+    arguments: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    """Re-submit the event queue file's queued graph uploads to the collector.
+
+    Prints one JSON object per job on standard output; Microcosm's output and
+    each job's message go to standard error. A missing or unusable event
+    queue file exits 8 or 9, as for `status`.
+    """
+    from microcosm_emitter.submissions.queued_graphs import (
+        GraphJobs,
+        ResubmitOptions,
+        run_command,
+    )
+    from microcosm_emitter.telemetry.service.run_status import (
+        MissingEventQueueFileError,
+        UnusableEventQueueFileError,
+        event_queue_file,
+    )
+
+    path = event_queue_file(arguments.event_queue_file)
+    try:
+        jobs = GraphJobs.open(path, writable=not arguments.dry_run)
+    except MissingEventQueueFileError:
+        print(NO_EVENT_QUEUE_FILE_MESSAGE.format(path=path), file=sys.stderr)
+        return EXIT_NO_EVENT_QUEUE_FILE
+    except UnusableEventQueueFileError as error:
+        print(error.message(path), file=sys.stderr)
+        return EXIT_UNUSABLE_EVENT_QUEUE_FILE
+    try:
+        exit_code = run_command(
+            jobs,
+            ResubmitOptions(
+                python=arguments.python,
+                publication_id=arguments.publication_id,
+                dry_run=arguments.dry_run,
+                timeout=arguments.timeout,
+                collector_origin=arguments.collector_origin,
+            ),
+            run_microcosm=_relay_microcosm,
+            out=lambda text: print(text, flush=True),
+            err=lambda text: print(text, file=sys.stderr),
+        )
+    finally:
+        jobs.close()
+    if exit_code is None:
+        parser.error(
+            f"argument --publication-id: {path} holds no graph job "
+            f"{arguments.publication_id}"
+        )
+    return exit_code
 
 
 def _run_microcosm(command: list[str]) -> subprocess.CompletedProcess[str] | OSError:
@@ -598,9 +683,9 @@ def main(argv: list[str] | None = None) -> int:
 
     ``argv`` defaults to ``sys.argv[1:]``. ``host`` hands the remaining arguments
     to the host's own parser; ``version`` prints ``version_report()`` as JSON;
-    an unexpected error in ``telemetry-token`` or ``backfill-orrery`` exits 7,
-    naming only the error's type; and ``status`` prints the event queue file's
-    runs as JSON.
+    an unexpected error in ``telemetry-token``, ``backfill-orrery`` or
+    ``resubmit-queued-graphs`` exits 7, naming only the error's type; and
+    ``status`` prints the event queue file's runs as JSON.
     """
     arguments = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(prog="microcosm-emitter", description=__doc__)
@@ -642,11 +727,7 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         metavar="PATH",
-        help="The event queue file to read. Without it, the default path for "
-        "this process's environment: $XDG_CACHE_HOME/microcosm/telemetry/"
-        "events.sqlite3, or ~/.cache/microcosm/telemetry/events.sqlite3 when "
-        "XDG_CACHE_HOME is unset or blank. That is a build's file only when the "
-        "build passed its emitter no path and ran with the same environment.",
+        help=EVENT_QUEUE_FILE_HELP,
     )
     backfill_parser = commands.add_parser(
         "backfill-orrery",
@@ -655,26 +736,44 @@ def main(argv: list[str] | None = None) -> int:
         description=BACKFILL_DESCRIPTION,
     )
     _add_backfill_arguments(backfill_parser)
+    resubmit_parser = commands.add_parser(
+        "resubmit-queued-graphs",
+        help=RESUBMIT_HELP,
+        description=RESUBMIT_DESCRIPTION,
+    )
+    add_resubmit_arguments(
+        resubmit_parser,
+        seconds=_positive_seconds,
+        default_timeout=BACKFILL_DEFAULT_TIMEOUT_SECONDS,
+        event_queue_file_help=EVENT_QUEUE_FILE_HELP,
+    )
+    _add_development_collector_url(resubmit_parser)
     if arguments[:1] == ["host"]:
         # The host parses its own options.
         from microcosm_emitter.host.__main__ import main as host_main
 
         return host_main(arguments[1:], description=describe())
     parsed = parser.parse_args(arguments)
-    if parsed.command in {"telemetry-token", "backfill-orrery"}:
+    # Each command, with the line it prints for an unexpected failure.
+    handlers: dict[str, tuple[Callable[[argparse.Namespace], int], str]] = {
+        "telemetry-token": (telemetry_token, TELEMETRY_TOKEN_UNEXPECTED_FAILURE),
+        "backfill-orrery": (
+            lambda parsed: backfill_orrery(parsed, backfill_parser),
+            BACKFILL_UNEXPECTED_FAILURE,
+        ),
+        "resubmit-queued-graphs": (
+            lambda parsed: resubmit_queued_graphs(parsed, resubmit_parser),
+            RESUBMIT_UNEXPECTED_FAILURE,
+        ),
+    }
+    if parsed.command in handlers:
+        handler, failure = handlers[parsed.command]
         try:
-            if parsed.command == "backfill-orrery":
-                return backfill_orrery(parsed, backfill_parser)
-            return telemetry_token(parsed)
+            return handler(parsed)
         # Any other failure exits 7 and names only the exception's type, since
         # its text can contain the credential.
         except Exception as error:  # noqa: BLE001
-            message = (
-                BACKFILL_UNEXPECTED_FAILURE
-                if parsed.command == "backfill-orrery"
-                else TELEMETRY_TOKEN_UNEXPECTED_FAILURE
-            )
-            print(message.format(error_type=type(error).__name__), file=sys.stderr)
+            print(failure.format(error_type=type(error).__name__), file=sys.stderr)
             return EXIT_UNEXPECTED_FAILURE
     if parsed.command == "status":
         return status(parsed)

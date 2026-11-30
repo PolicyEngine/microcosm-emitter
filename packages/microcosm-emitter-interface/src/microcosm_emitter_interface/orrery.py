@@ -1,8 +1,15 @@
-"""Typed Orrery input hand-over: the emitter's existing graph publication queue.
+"""Typed Orrery input hand-over to the Orrery module of emitters before 0.20.0.
 
-The emitter hashes the selected preserved files, durably queues them and
-delivers them; this package only names the files and their roles. The shapes
-equal ``microcosm_emitter.orrery.contracts``.
+Those emitters hashed the selected preserved files, queued them and uploaded
+them to microcosm-runs, which never accepted them. Since 0.20.0 the emitter has
+no Orrery module: it starts without it when asked for it, and answers each of
+these calls as from an unavailable module (``orrery_inventory`` returns
+``None``, and the receipt calls a ``failed`` receipt with
+``local_service_unavailable``). Builds hand their Orrery inputs to the collector
+with their staged bundle instead, and ``microcosm-emitter
+resubmit-queued-graphs`` re-submits the uploads earlier emitters queued. The
+types stay so that callers built against them keep working; no Microcosm build
+uses them since microcosm#1748.
 """
 
 from __future__ import annotations
@@ -60,7 +67,10 @@ class PublicationReceipt(TypedDict):
 
 @dataclass(frozen=True)
 class OrrerySettings:
-    """Configuration for the emitter's Orrery module; defaults are production."""
+    """Configuration for the Orrery module of emitters before 0.20.0.
+
+    Since 0.20.0 the emitter starts without the module this configures.
+    """
 
     development_collector_url: str | None = None
     publication_origin: str | None = None

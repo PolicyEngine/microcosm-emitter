@@ -10,9 +10,11 @@ def main(emitter_command: str) -> None:
     """Start the emitter at ``emitter_command`` from a build environment and use it.
 
     The environment must lack the emitter package, and the interface package must
-    have no dependencies and ship its protocol fixtures. The started emitter must
-    run all three modules at the interface's version, accept telemetry, an Orrery
-    hand-over and a run file, create its hand-over database, and exit with 0 once
+    have no dependencies and ship its protocol fixtures. Asked for the telemetry,
+    Orrery and Hugging Face modules, the started emitter must run the telemetry
+    and Hugging Face modules at the interface's version (it has no Orrery module
+    since 0.20.0, so the interface's Orrery calls answer as unavailable), accept
+    telemetry and a run file, create its hand-over database, and exit with 0 once
     the client closes. The interface's command calls then read the same emitter:
     ``version`` reports the interface's version and protocol version 1, and
     ``status`` lists the run the client recorded.
@@ -38,7 +40,7 @@ def main(emitter_command: str) -> None:
     assert protocol_fixtures(1), "protocol fixtures must ship in the wheel"
     directory = Path.cwd() / "interface-graph"
     directory.mkdir()
-    (directory / "graph.orrery.json").write_text('{"synthetic":true}')
+    (directory / "graph.schema.json").write_text('{"synthetic":true}')
     client = EmitterClient.start(
         telemetry=TelemetrySettings(
             run=TelemetryRun("interface-wheel", "UK", "installed"),
@@ -58,14 +60,19 @@ def main(emitter_command: str) -> None:
     )
     assert client.available, client.startup_error
     try:
-        assert client.modules == {"telemetry", "orrery", "huggingface"}
+        assert client.modules == {"telemetry", "huggingface"}
         assert client.emitter_version == interface.version
         assert client.telemetry.transition_stage("compile")
         assert client.telemetry.complete()
-        inventory = client.orrery_inventory(directory, {"graph.orrery.json": "graph"})
-        assert inventory is not None
-        receipt = client.hand_over_orrery_inputs(directory, inventory, wait_seconds=0)
-        assert receipt["status"] == "pending", receipt
+        roles = {"graph.schema.json": "schema"}
+        assert client.orrery_inventory(directory, roles) is None
+        receipt = client.hand_over_orrery_inputs(
+            directory,
+            {"version": 1, "publication_id": "interface-wheel", "files": []},
+            wait_seconds=0,
+        )
+        assert receipt["status"] == "failed", receipt
+        assert receipt["error_code"] == "local_service_unavailable", receipt
         progress = Path.cwd() / "progress.json"
         progress.write_text('{"stage":"created"}')
         staged = client.stage_run_files(

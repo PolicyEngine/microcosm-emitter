@@ -16,8 +16,8 @@ from microcosm_emitter_interface.launcher import (
     resolve_command,
     start_emitter,
 )
-from microcosm_emitter_interface.orrery import OrrerySettings
 from microcosm_emitter_interface.protocol import PROTOCOL_VERSION
+from microcosm_emitter_interface.staging import HuggingFaceSettings
 from microcosm_emitter_interface.telemetry import TelemetryRun, TelemetrySettings
 
 INSTALLED_COMMAND = shutil.which(DEFAULT_COMMAND)
@@ -26,11 +26,13 @@ FAKE_HUGGINGFACE_TOKEN = "hf_fake_value_from_huggingface_token"
 FAKE_SAVED_LOGIN_TOKEN = "hf_fake_value_from_saved_login"
 
 
-def idle_orrery() -> OrrerySettings:
-    return OrrerySettings(
-        development_collector_url="http://127.0.0.1:1",
-        publication_origin="http://127.0.0.1:1",
-    )
+def idle_modules(spool_path: Path) -> dict:
+    """Return the configuration of a Hugging Face module with nothing to deliver.
+
+    It has collector submissions off and no hand-overs, so it makes no network
+    requests.
+    """
+    return {"huggingface": HuggingFaceSettings().configuration(spool_path)}
 
 
 def test_explicit_command_wins_over_the_environment_and_the_path(
@@ -91,15 +93,17 @@ def test_client_without_an_installed_emitter_is_unavailable_and_never_raises(
 def test_emitter_runs_as_a_child_of_the_build_under_the_same_user(tmp_path):
     assert INSTALLED_COMMAND is not None
     process = start_emitter(
-        {"orrery": idle_orrery().configuration(tmp_path / "events.sqlite3")},
+        idle_modules(tmp_path / "events.sqlite3"),
         command=INSTALLED_COMMAND,
     )
     try:
         child = psutil.Process(process.process.pid)
         assert child.ppid() == os.getpid()
         assert child.uids().real == os.getuid()
-        assert "spool_path" not in " ".join(child.cmdline())
-        assert process.description["modules"] == ["orrery"]
+        # The module configuration reaches the child on its standard input,
+        # never in its arguments.
+        assert "handover_database_path" not in " ".join(child.cmdline())
+        assert process.description["modules"] == ["huggingface"]
         assert PROTOCOL_VERSION in process.description["protocol_versions"]
     finally:
         process.close()
@@ -175,7 +179,7 @@ def test_emitter_that_does_not_accept_this_protocol_version_is_stopped(
     )
     with pytest.raises(EmitterStartupError) as failure:
         start_emitter(
-            {"orrery": idle_orrery().configuration(tmp_path / "events.sqlite3")},
+            idle_modules(tmp_path / "events.sqlite3"),
             command=future_only,
         )
     assert failure.value.reason == "unsupported_protocol_version"
@@ -204,7 +208,7 @@ def test_emitter_that_exits_reports_only_its_exit_code(
 
 def test_close_stops_the_emitter_and_removes_its_runtime_directory(tmp_path):
     process = start_emitter(
-        {"orrery": idle_orrery().configuration(tmp_path / "events.sqlite3")},
+        idle_modules(tmp_path / "events.sqlite3"),
         command=INSTALLED_COMMAND,
     )
     process.close()

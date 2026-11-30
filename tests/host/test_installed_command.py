@@ -34,16 +34,13 @@ def installed_command() -> str:
     return command
 
 
-def orrery_configuration(spool_path: Path) -> dict:
-    """Return the configuration of a real Orrery module.
+def idle_configuration(spool_path: Path) -> dict:
+    """Return the configuration of a real Hugging Face module with nothing to do.
 
-    The module's idle worker makes no network requests.
+    It keeps its hand-overs beside ``spool_path``, has collector submissions
+    off and no hand-overs, so it makes no network requests.
     """
-    return {
-        "spool_path": str(spool_path),
-        "development_collector_url": "http://127.0.0.1:1",
-        "publication_origin": "http://127.0.0.1:1",
-    }
+    return {"handover_database_path": str(spool_path.with_suffix(".handovers.sqlite3"))}
 
 
 def socket_request(socket_path: Path, payload: dict, *, timeout: float = 2.0):
@@ -143,7 +140,7 @@ def test_installed_command_runs_the_host_and_reports_its_protocol_versions(
     tmp_path, runtime_directory
 ):
     process, socket_path = start_command(
-        {"orrery": orrery_configuration(tmp_path / "events.sqlite3")},
+        {"huggingface": idle_configuration(tmp_path / "events.sqlite3")},
         runtime_directory,
     )
     try:
@@ -152,7 +149,7 @@ def test_installed_command_runs_the_host_and_reports_its_protocol_versions(
         assert description == {
             "emitter_version": version("microcosm-emitter"),
             "protocol_versions": supported_protocol_versions(),
-            "modules": ["orrery"],
+            "modules": ["huggingface"],
             "skipped_modules": [],
         }
     finally:
@@ -194,10 +191,8 @@ def test_host_without_a_parent_creation_time_reads_it_from_its_own_parent(
                     stdin=reader, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=True,
                 )
-                writer.sendall(json.dumps({"orrery": {
-                    "spool_path": spool_path,
-                    "development_collector_url": "http://127.0.0.1:1",
-                    "publication_origin": "http://127.0.0.1:1",
+                writer.sendall(json.dumps({"huggingface": {
+                    "handover_database_path": spool_path,
                 }}).encode())
                 writer.shutdown(socket.SHUT_WR)
             ready = False
@@ -225,7 +220,7 @@ def test_host_without_a_parent_creation_time_reads_it_from_its_own_parent(
             str(launcher_script),
             installed_command(),
             str(socket_path),
-            str(tmp_path / "events.sqlite3"),
+            str(tmp_path / "events.handovers.sqlite3"),
         ],
         capture_output=True,
         text=True,
@@ -252,7 +247,7 @@ def test_host_refuses_a_parent_process_identifier_that_is_not_its_parent(
 ):
     unrelated_process = 1  # init or launchd, never the test's child's parent
     process, socket_path = start_command(
-        {"orrery": orrery_configuration(tmp_path / "events.sqlite3")},
+        {"huggingface": idle_configuration(tmp_path / "events.sqlite3")},
         runtime_directory,
         parent_pid=unrelated_process,
     )
@@ -266,7 +261,7 @@ def test_unavailable_modules_are_skipped_only_when_requested(
     tmp_path, runtime_directories
 ):
     configurations = {
-        "orrery": orrery_configuration(tmp_path / "events.sqlite3"),
+        "huggingface": idle_configuration(tmp_path / "events.sqlite3"),
         "not-installed": {},
     }
     refused, _ = start_command(configurations, runtime_directories())
@@ -282,7 +277,7 @@ def test_unavailable_modules_are_skipped_only_when_requested(
     try:
         wait_until_ready(process, socket_path)
         description = json.loads(socket_request(socket_path, {"action": "hello"}))
-        assert description["modules"] == ["orrery"]
+        assert description["modules"] == ["huggingface"]
         assert description["skipped_modules"] == ["not-installed"]
         # A request to a skipped module is refused like one to an unknown
         # module, and the host keeps serving the modules it loaded.
@@ -408,7 +403,7 @@ def test_module_entry_keeps_working_for_existing_launchers(tmp_path, runtime_dir
         )
         writer.sendall(
             json.dumps(
-                {"orrery": orrery_configuration(tmp_path / "events.sqlite3")}
+                {"huggingface": idle_configuration(tmp_path / "events.sqlite3")}
             ).encode()
         )
         writer.shutdown(socket.SHUT_WR)

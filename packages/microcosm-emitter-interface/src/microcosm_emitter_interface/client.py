@@ -322,7 +322,10 @@ class EmitterClient:
         *,
         publication_id: str | None = None,
     ) -> PublicationInventory | None:
-        """Ask the emitter to measure the selected preserved Orrery input files."""
+        """Ask the emitter to measure the selected preserved Orrery input files.
+
+        Emitters from 0.20.0 have no Orrery module, so this returns ``None``.
+        """
         response = self._query(
             ORRERY_MODULE,
             lambda: inventory_message(directory, roles, publication_id),
@@ -337,7 +340,11 @@ class EmitterClient:
         *,
         wait_seconds: float = 30.0,
     ) -> PublicationReceipt:
-        """Queue the inventoried files; wait only after the durable enqueue."""
+        """Queue the inventoried files; wait only after the durable enqueue.
+
+        Emitters from 0.20.0 have no Orrery module, so this returns a ``failed``
+        receipt with ``local_service_unavailable``.
+        """
         publication_id = publication_id_of(inventory)
         if publication_id is None:
             self._fail("Orrery", "invalid_arguments")
@@ -361,7 +368,8 @@ class EmitterClient:
 
         Without an answer that holds a receipt, the result is a ``failed``
         receipt whose ``error_code`` says why (``local_service_unavailable``
-        or ``invalid_arguments``).
+        or ``invalid_arguments``), as from every emitter from 0.20.0, which
+        has no Orrery module.
         """
         return self._orrery_receipt_request(
             lambda: receipt_message(publication_id), publication_id
@@ -374,7 +382,8 @@ class EmitterClient:
 
         Waits up to ``wait_seconds`` (by default not at all) while the receipt
         stays ``pending`` with an unchanged ``attempts`` count, then returns
-        the latest receipt.
+        the latest receipt. Emitters from 0.20.0 have no Orrery module, so it is
+        a ``failed`` receipt with ``local_service_unavailable``.
         """
         receipt = self._orrery_receipt_request(
             lambda: retry_message(publication_id), publication_id
