@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from given_token import GIVEN_TOKEN_VARIABLES, given_token_variables, set_variables
 
 from microcosm_emitter import cli
 from microcosm_emitter.core import auth as auth_module
@@ -41,6 +42,7 @@ EXIT_USAGE_ERROR = 2
 EXIT_MISSING_CREDENTIAL = 3
 EXIT_REJECTED_CREDENTIAL = 4
 EXIT_COLLECTOR_UNAVAILABLE = 5
+EXIT_UNEXPECTED_FAILURE = 7
 EXIT_BUILD_UNUSABLE = 10
 EXIT_MICROCOSM_FAILED = 11
 EXIT_SUBMISSION_NOT_SUCCEEDED = 12
@@ -299,6 +301,28 @@ def test_a_directory_that_does_not_exist_is_refused(
     assert microcosm.runs() == []
 
 
+@pytest.mark.parametrize(
+    "linked_name", ["graph.schema.json", "execution.evidence.json"]
+)
+@pytest.mark.usefixtures("operator_login")
+def test_a_linked_schema_or_evidence_index_is_refused(
+    tmp_path, collector, microcosm, capsys, linked_name
+):
+    build = finished_build(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / linked_name).write_bytes((build / linked_name).read_bytes())
+    (build / linked_name).unlink()
+    (build / linked_name).symlink_to(elsewhere / linked_name)
+
+    exit_code = backfill(build, collector=collector)
+
+    assert exit_code == EXIT_BUILD_UNUSABLE
+    assert linked_name in capsys.readouterr().err
+    assert microcosm.runs() == []
+    assert collector.created == []
+
+
 def test_revision_is_refused_for_a_build_that_recorded_its_schema(
     tmp_path, collector, microcosm, operator_login, capsys
 ):
@@ -466,8 +490,13 @@ def test_records_naming_different_builds_are_refused(
 
 @pytest.mark.parametrize(
     "record_text",
-    ["[]", "{not json", json.dumps({"build_id": "not a safe id"})],
-    ids=["not an object", "not JSON", "unsafe build ID"],
+    [
+        "[]",
+        "{not json",
+        json.dumps({"build_id": "not a safe id"}),
+        "[" * 100_000 + "]" * 100_000,
+    ],
+    ids=["not an object", "not JSON", "unsafe build ID", "nested too deeply"],
 )
 @pytest.mark.usefixtures("operator_login")
 def test_a_record_that_cannot_be_read_is_refused(
@@ -477,6 +506,21 @@ def test_a_record_that_cannot_be_read_is_refused(
     (build / "build.json").write_text(record_text)
 
     exit_code = backfill(build, "--build-id", BUILD_ID, collector=collector)
+
+    assert exit_code == EXIT_BUILD_UNUSABLE
+    assert "build.json" in capsys.readouterr().err
+    assert microcosm.runs() == []
+
+
+def test_a_linked_build_record_is_refused(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build = finished_build(tmp_path, records={})
+    record = tmp_path / "record-elsewhere.json"
+    record.write_text(json.dumps({"build_id": BUILD_ID}))
+    (build / "build.json").symlink_to(record)
+
+    exit_code = backfill(build, collector=collector)
 
     assert exit_code == EXIT_BUILD_UNUSABLE
     assert "build.json" in capsys.readouterr().err
@@ -593,6 +637,19 @@ def test_output_microcosm_never_writes_is_refused(
 
     assert exit_code == EXIT_MICROCOSM_FAILED
     assert named in capsys.readouterr().err
+    assert collector.created == []
+
+
+def test_microcosm_writing_no_output_directory_fails_the_command(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build = finished_build(tmp_path)
+    microcosm.fault("no-output")
+
+    exit_code = backfill(build, collector=collector)
+
+    assert exit_code == EXIT_MICROCOSM_FAILED
+    assert "nothing was submitted" in capsys.readouterr().err
     assert collector.created == []
 
 
@@ -732,6 +789,27 @@ def test_no_final_status_within_the_timeout_names_the_submission(
     [submission_id] = collector.submissions
     assert collector.completed == [submission_id]
     assert submission_id in captured.err
+    # It never waited the whole timeout: the next check was due after it.
+    assert "--timeout" in captured.err
+    assert "within" not in captured.err
+    assert captured.out == ""
+
+
+def test_a_refused_status_request_leaves_the_final_status_unknown(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build = finished_build(tmp_path)
+    collector.status_answers = [422]
+
+    exit_code = backfill(build, collector=collector)
+
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED
+    [submission_id] = collector.submissions
+    assert submission_id in captured.err
+    assert "COLLECTOR_REFUSED_422" in captured.err
+    assert "not known" in captured.err
+    assert "final status for" not in captured.err
     assert captured.out == ""
 
 
@@ -744,7 +822,11 @@ def test_a_collector_without_intake_leaves_the_command_unfinished(
     exit_code = backfill(build, collector=collector)
 
     assert exit_code == EXIT_COLLECTOR_UNAVAILABLE
-    assert "COLLECTOR_INTAKE_NOT_ENABLED" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "COLLECTOR_INTAKE_NOT_ENABLED" in error
+    # The collector asks for an hour; the command stopped at once.
+    assert "--timeout" in error
+    assert "within" not in error
     assert collector.created == []
 
 
@@ -786,6 +868,78 @@ def test_a_refused_login_cannot_submit(
     assert exit_code == EXIT_REJECTED_CREDENTIAL
     assert SYNTHETIC_HUGGING_FACE_TOKEN not in captured.err
     assert collector.created == []
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_a_login_that_cannot_be_sent_says_so(
+    tmp_path, collector, microcosm, monkeypatch, capsys
+):
+    build = finished_build(tmp_path)
+    monkeypatch.setenv("HF_TOKEN", f"{SYNTHETIC_HUGGING_FACE_TOKEN}\nsecond-part")
+
+    exit_code = backfill(build, collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_REJECTED_CREDENTIAL
+    assert "cannot be sent" in error
+    assert SYNTHETIC_HUGGING_FACE_TOKEN not in error
+    assert collector.exchange_requests == []
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_a_given_collector_token_is_named_as_what_stops_the_submission(
+    tmp_path, collector, microcosm, monkeypatch, capsys
+):
+    build = finished_build(tmp_path)
+    set_variables(monkeypatch, given_token_variables(collector.origin))
+
+    exit_code = backfill(build, collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_MISSING_CREDENTIAL
+    assert GIVEN_TOKEN_VARIABLES[0] in error
+    assert "synthetic-telemetry-token" not in error
+    assert collector.created == []
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_unusable_given_token_variables_are_named(
+    tmp_path, collector, microcosm, monkeypatch, capsys
+):
+    build = finished_build(tmp_path)
+    monkeypatch.setenv(GIVEN_TOKEN_VARIABLES[0], "synthetic-telemetry-token")
+
+    exit_code = backfill(build, collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_MISSING_CREDENTIAL
+    assert GIVEN_TOKEN_VARIABLES[1] in error
+    assert "synthetic-telemetry-token" not in error
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_an_unexpected_error_names_only_its_type_and_removes_the_inputs(
+    tmp_path, collector, microcosm, monkeypatch, capsys
+):
+    from microcosm_emitter.submissions import backfill as backfill_module
+
+    def fail_with_the_credential(*arguments, **options):
+        error_message = f"an error quoting {SYNTHETIC_HUGGING_FACE_TOKEN}"
+        raise RuntimeError(error_message)
+
+    monkeypatch.setattr(
+        backfill_module, "deliver_to_collector", fail_with_the_credential
+    )
+    build = finished_build(tmp_path)
+
+    exit_code = backfill(build, collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_UNEXPECTED_FAILURE
+    assert "RuntimeError" in error
+    assert SYNTHETIC_HUGGING_FACE_TOKEN not in error
+    [run] = microcosm.runs()
+    assert not Path(option_values(run["arguments"])["--output"]).parent.exists()
 
 
 def test_the_help_says_a_staged_build_gets_a_second_document(capsys):
