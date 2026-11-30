@@ -10,6 +10,8 @@ codes the tests choose.
 ``finish`` plays the collector's worker: it moves a submission to a status
 the test names (``processing``, or a final ``succeeded``, ``rejected`` or
 ``failed``), with the handler's ``result`` or a ``rejection``.
+``finish_on_completion`` does the same as soon as a submission's completion
+is accepted, for a client that waits for the final status itself.
 ``hold_status_checks`` makes status requests wait, as ``hold_uploads`` does
 for uploads.
 
@@ -256,6 +258,10 @@ class FakeCollector:
         self.status_check_started = threading.Event()
         self.status_checks_released = threading.Event()
         self.status_checks_released.set()
+        #: ``(status, details)``: finish each submission as its completion is
+        #: accepted, with ``details`` as the ``result`` of ``succeeded`` or
+        #: the ``rejection`` of ``rejected`` or ``failed``.
+        self.finish_on_completion: tuple[str, dict[str, Any]] | None = None
         #: Store each upload with its bytes reversed, so its SHA-256 differs.
         self.corrupt_uploads = False
         #: Signs the upload of each file named here under the given name
@@ -352,16 +358,27 @@ class FakeCollector:
     ) -> None:
         """Move a submission to ``status``, as the collector's worker would."""
         with self._lock:
-            submission = self.submissions[submission_id]
-            submission["status"] = status
-            if submission["job"] is not None:
-                submission["job"] = {**submission["job"], "attempts": 1}
-            final = status in {"succeeded", "rejected", "failed"}
-            submission["finished_at"] = (
-                "2026-10-20T09:05:00.000000+00:00" if final else None
-            )
-            submission["result"] = result if status == "succeeded" else None
-            submission["rejection"] = rejection if status != "succeeded" else None
+            self._finish(submission_id, status, result=result, rejection=rejection)
+
+    def _finish(
+        self,
+        submission_id: str,
+        status: str,
+        *,
+        result: dict[str, Any] | None,
+        rejection: dict[str, str] | None,
+    ) -> None:
+        """Move a submission to ``status``; the caller holds the lock."""
+        submission = self.submissions[submission_id]
+        submission["status"] = status
+        if submission["job"] is not None:
+            submission["job"] = {**submission["job"], "attempts": 1}
+        final = status in {"succeeded", "rejected", "failed"}
+        submission["finished_at"] = (
+            "2026-10-20T09:05:00.000000+00:00" if final else None
+        )
+        submission["result"] = result if status == "succeeded" else None
+        submission["rejection"] = rejection if status != "succeeded" else None
 
     def start(self) -> FakeCollector:
         for thread in self._threads:
@@ -669,6 +686,12 @@ class FakeCollector:
                 "message": f"{mismatched[0]} has another recorded SHA-256.",
             }
             return handler._json(200, self._status_document(submission_id))
+        self._accept(handler, submission_id)
+        return None
+
+    def _accept(self, handler: Any, submission_id: str) -> None:
+        """Queue a completed submission, or finish it with ``finish_on_completion``."""
+        submission = self.submissions[submission_id]
         submission["status"] = "queued"
         submission["accepted_at"] = "2026-10-20T09:01:00.000000+00:00"
         submission["job"] = {
@@ -676,5 +699,14 @@ class FakeCollector:
             "processing_round": 1,
             "attempts": 0,
         }
-        handler._json(202, self._status_document(submission_id))
-        return None
+        if self.finish_on_completion is None:
+            handler._json(202, self._status_document(submission_id))
+            return
+        status, details = self.finish_on_completion
+        self._finish(
+            submission_id,
+            status,
+            result=details if status == "succeeded" else None,
+            rejection=None if status == "succeeded" else details,
+        )
+        handler._json(200, self._status_document(submission_id))
