@@ -53,8 +53,10 @@ UNUSABLE = (
 EXIT_SUCCEEDED = 0
 EXIT_USAGE_ERROR = 2
 EXIT_MISSING_CREDENTIAL = 3
+EXIT_REJECTED_CREDENTIAL = 4
 EXIT_COLLECTOR_UNAVAILABLE = 5
 EXIT_NO_EVENT_QUEUE_FILE = 8
+EXIT_UNUSABLE_EVENT_QUEUE_FILE = 9
 EXIT_MICROCOSM_FAILED = 11
 
 
@@ -496,8 +498,9 @@ def test_without_a_login_the_command_stops_and_every_job_stays_pending(
     captured = capsys.readouterr()
     assert exit_code == EXIT_MISSING_CREDENTIAL
     assert "HF_TOKEN" in captured.err
-    # The first job found no login, so the second was not tried.
-    assert len(microcosm.runs()) == 1
+    # The login is checked before Microcosm's command runs for any job.
+    assert microcosm.runs() == []
+    assert collector.submissions == {}
     for publication_id in (PUBLICATION_ID, OTHER_PUBLICATION_ID):
         recorded = job(path, publication_id)
         assert recorded.status == "pending"
@@ -638,3 +641,143 @@ def test_a_missing_event_queue_file_exits_8_and_creates_nothing(
     assert str(path) in capsys.readouterr().err
     assert not path.exists()
     assert not path.parent.exists()
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_a_refused_login_stops_the_command_and_every_job_stays_pending(
+    tmp_path, collector, microcosm, capsys
+):
+    first = queued_upload(tmp_path)
+    second = queued_upload(tmp_path, publication_id=OTHER_PUBLICATION_ID)
+    path = event_queue_file(tmp_path, first, second)
+    collector.exchange_status = 403
+
+    exit_code = resubmit(path, collector=collector)
+
+    assert exit_code == EXIT_REJECTED_CREDENTIAL
+    # The collector answers for the login only when it is exchanged, after
+    # Microcosm's command ran for the first job; the second is not tried.
+    assert len(microcosm.runs()) == 1
+    [report] = reports(capsys.readouterr().out)
+    assert (report["status"], report["reason"]) == ("pending", "credential_rejected")
+    for publication_id in (PUBLICATION_ID, OTHER_PUBLICATION_ID):
+        assert job(path, publication_id).status == "pending"
+
+
+def test_a_named_job_that_meets_a_failure_that_may_pass_keeps_its_record(
+    tmp_path, microcosm, operator_login, capsys
+):
+    """A job recorded not_resubmitted and named again stays so after such a failure.
+
+    The report names the status its row keeps, so a later run without
+    --publication-id, which tries only pending jobs, is not expected to try it.
+    """
+    upload = queued_upload(tmp_path)
+    path = event_queue_file(
+        tmp_path, upload, statuses={PUBLICATION_ID: "not_resubmitted"}
+    )
+
+    exit_code = resubmit(
+        path,
+        "--publication-id",
+        PUBLICATION_ID,
+        "--development-collector-url",
+        UNREACHABLE_COLLECTOR_URL,
+    )
+
+    assert exit_code == EXIT_COLLECTOR_UNAVAILABLE
+    [report] = reports(capsys.readouterr().out)
+    assert (report["status"], report["reason"]) == (
+        "not_resubmitted",
+        "collector_unavailable",
+    )
+    recorded = job(path, PUBLICATION_ID)
+    assert recorded.status == "not_resubmitted"
+    assert recorded.receipt["error_code"] == "publication_http_403"
+
+
+def test_unexpected_microcosm_output_leaves_the_job_pending(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    upload = queued_upload(tmp_path)
+    path = event_queue_file(tmp_path, upload)
+    microcosm.fault("extra-file")
+
+    exit_code = resubmit(path, collector=collector)
+
+    assert exit_code == EXIT_MICROCOSM_FAILED
+    assert collector.submissions == {}
+    [report] = reports(capsys.readouterr().out)
+    assert (report["status"], report["reason"]) == ("pending", "microcosm_failed")
+    assert job(path, PUBLICATION_ID).status == "pending"
+
+
+def test_a_national_builds_upload_is_resubmitted_from_its_own_attempts_directory(
+    tmp_path, collector, microcosm, operator_login
+):
+    upload = queued_upload(tmp_path, attempts_directory="uk-national-attempts")
+    path = event_queue_file(tmp_path, upload)
+    collector.finish_on_completion = SUCCEEDED
+
+    assert resubmit(path, collector=collector) == EXIT_SUCCEEDED
+
+    [run] = microcosm.runs()
+    assert option_values(run["arguments"])["--store"] == str(upload.store.resolve())
+    assert job(path, PUBLICATION_ID).status == "resubmitted"
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_a_preserved_file_replaced_by_a_link_is_not_resubmitted(
+    tmp_path, collector, microcosm, capsys
+):
+    upload = queued_upload(tmp_path)
+    path = event_queue_file(tmp_path, upload)
+    schema = upload.preserved / "graph.schema.json"
+    copy = tmp_path / "schema-copy.json"
+    copy.write_bytes(schema.read_bytes())
+    schema.unlink()
+    schema.symlink_to(copy)
+
+    assert resubmit(path, collector=collector) == EXIT_SUCCEEDED
+
+    assert microcosm.runs() == []
+    [report] = reports(capsys.readouterr().out)
+    assert (report["status"], report["reason"]) == (
+        "not_resubmitted",
+        "preserved_files_missing",
+    )
+
+
+def test_a_dry_run_reads_an_event_queue_file_it_may_not_write(
+    tmp_path, microcosm, no_login, capsys
+):
+    upload = queued_upload(tmp_path)
+    path = event_queue_file(tmp_path, upload)
+    path.chmod(0o444)
+    try:
+        exit_code = resubmit(path, "--dry-run")
+    finally:
+        path.chmod(0o644)
+
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_SUCCEEDED, captured.err
+    [report] = reports(captured.out)
+    assert report["status"] == "planned"
+
+
+def test_an_event_queue_file_it_may_not_write_exits_9_and_says_so(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    upload = queued_upload(tmp_path)
+    path = event_queue_file(tmp_path, upload)
+    path.chmod(0o444)
+    try:
+        exit_code = resubmit(path, collector=collector)
+    finally:
+        path.chmod(0o644)
+
+    assert exit_code == EXIT_UNUSABLE_EVENT_QUEUE_FILE
+    error = capsys.readouterr().err
+    assert str(path) in error
+    assert "cannot be written" in error
+    assert microcosm.runs() == []

@@ -100,7 +100,9 @@ def test_emitter_runs_as_a_child_of_the_build_under_the_same_user(tmp_path):
         child = psutil.Process(process.process.pid)
         assert child.ppid() == os.getpid()
         assert child.uids().real == os.getuid()
-        assert "spool_path" not in " ".join(child.cmdline())
+        # The module configuration reaches the child on its standard input,
+        # never in its arguments.
+        assert "handover_database_path" not in " ".join(child.cmdline())
         assert process.description["modules"] == ["huggingface"]
         assert PROTOCOL_VERSION in process.description["protocol_versions"]
     finally:

@@ -151,8 +151,8 @@ def test_finished_telemetry_keeps_the_shared_process_until_outer_cleanup(
                 "heartbeat_seconds": 0.001,
                 "development_collector_url": "http://127.0.0.1:1",
             },
-            # A build's later hand-overs go to the Hugging Face module of
-            # the same emitter after its telemetry finishes.
+            # A build's other module keeps the shared emitter running after
+            # its telemetry finishes, until outer cleanup closes it.
             "huggingface": {
                 "handover_database_path": str(tmp_path / "combined.handovers.sqlite3")
             },
