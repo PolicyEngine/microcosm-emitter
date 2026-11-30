@@ -14,12 +14,14 @@ the attempt's ``request.json``. Here ``--python`` is the test interpreter and
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from given_token import given_token_variables, set_variables
 
 from microcosm_emitter import cli
 from microcosm_emitter.core import auth as auth_module
@@ -748,9 +750,15 @@ def test_a_preserved_file_replaced_by_a_link_is_not_resubmitted(
     )
 
 
+def skip_as_root():
+    if os.geteuid() == 0:
+        pytest.skip("root may write any file")
+
+
 def test_a_dry_run_reads_an_event_queue_file_it_may_not_write(
     tmp_path, microcosm, no_login, capsys
 ):
+    skip_as_root()
     upload = queued_upload(tmp_path)
     path = event_queue_file(tmp_path, upload)
     path.chmod(0o444)
@@ -768,6 +776,7 @@ def test_a_dry_run_reads_an_event_queue_file_it_may_not_write(
 def test_an_event_queue_file_it_may_not_write_exits_9_and_says_so(
     tmp_path, collector, microcosm, operator_login, capsys
 ):
+    skip_as_root()
     upload = queued_upload(tmp_path)
     path = event_queue_file(tmp_path, upload)
     path.chmod(0o444)
@@ -781,3 +790,60 @@ def test_an_event_queue_file_it_may_not_write_exits_9_and_says_so(
     assert str(path) in error
     assert "cannot be written" in error
     assert microcosm.runs() == []
+
+
+def test_an_event_queue_file_in_a_directory_it_may_not_write_exits_9_first(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    """Each write makes a journal beside the file, so its directory must be writable.
+
+    The command refuses before any job is tried, not after a submission.
+    """
+    skip_as_root()
+    upload = queued_upload(tmp_path)
+    directory = tmp_path / "cache"
+    directory.mkdir()
+    path = event_queue_file(directory, upload)
+    directory.chmod(0o555)
+    try:
+        exit_code = resubmit(path, collector=collector)
+    finally:
+        directory.chmod(0o755)
+
+    assert exit_code == EXIT_UNUSABLE_EVENT_QUEUE_FILE
+    assert "cannot be written" in capsys.readouterr().err
+    assert microcosm.runs() == []
+    assert collector.submissions == {}
+    assert job(path, PUBLICATION_ID).status == "pending"
+
+
+@pytest.mark.usefixtures("no_login")
+def test_nothing_to_send_needs_no_login(tmp_path, collector, microcosm, capsys):
+    finished = queued_upload(tmp_path)
+    path = event_queue_file(
+        tmp_path, finished, statuses={PUBLICATION_ID: "resubmitted"}
+    )
+
+    # No pending job, and a named job that is already re-submitted.
+    assert resubmit(path, collector=collector) == EXIT_SUCCEEDED
+    exit_code = resubmit(path, "--publication-id", PUBLICATION_ID, collector=collector)
+
+    assert exit_code == EXIT_SUCCEEDED
+    [report] = reports(capsys.readouterr().out)
+    assert report["status"] == "resubmitted"
+    assert microcosm.runs() == []
+
+
+@pytest.mark.usefixtures("operator_login")
+def test_a_telemetry_only_collector_token_stops_the_command_before_microcosm(
+    tmp_path, collector, microcosm, monkeypatch, capsys
+):
+    path = event_queue_file(tmp_path, queued_upload(tmp_path))
+    set_variables(monkeypatch, given_token_variables(collector.origin))
+
+    exit_code = resubmit(path, collector=collector)
+
+    assert exit_code == EXIT_MISSING_CREDENTIAL
+    assert capsys.readouterr().err
+    assert microcosm.runs() == []
+    assert job(path, PUBLICATION_ID).status == "pending"
