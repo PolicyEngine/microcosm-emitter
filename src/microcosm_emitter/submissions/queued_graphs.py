@@ -100,6 +100,9 @@ REASON_SUBMISSION_NOT_SUCCEEDED: Final = "submission_not_succeeded"
 #: Why a job stays ``pending``: Microcosm's command could not run or failed,
 #: or, by the command's exit code, the delivery could not finish.
 REASON_MICROCOSM_FAILED: Final = "microcosm_failed"
+#: The collector refused the submission, or the request for its status, before
+#: giving a final receipt, so whether it was processed is not known.
+REASON_SUBMISSION_NOT_CONFIRMED: Final = "submission_not_confirmed"
 PENDING_REASONS: Final = {
     EXIT_MISSING_CREDENTIAL: "credential_missing",
     EXIT_REJECTED_CREDENTIAL: "credential_rejected",
@@ -252,7 +255,9 @@ class GraphJobs:
         # SQLite writes a journal beside the file for each change, so the
         # directory must be writable too; checked before any job is tried.
         if writable and not (
-            os.access(path, os.W_OK) and os.access(path.parent, os.W_OK | os.X_OK)
+            os.access(path, os.W_OK)
+            # SQLite writes the journal beside the file a link points to.
+            and os.access(path.resolve().parent, os.W_OK | os.X_OK)
         ):
             raise UnusableEventQueueFileError(Problem.NOT_WRITABLE)
         engine = (
@@ -361,9 +366,18 @@ def _inventory_roles(job: QueuedGraph) -> dict[str, str]:
                 REASON_PRESERVED_FILES_MISSING,
                 f"The preserved file {path} is missing or not a regular file.",
             )
-        if path.stat().st_size != listed.get("bytes") or sha256_file(
-            path
-        ) != listed.get("sha256"):
+        try:
+            unchanged = path.stat().st_size == listed.get("bytes") and sha256_file(
+                path
+            ) == listed.get("sha256")
+        except OSError as error:
+            # Recorded like an unreadable attempt record, so the jobs after
+            # this one are still tried; --publication-id tries it again.
+            raise NotResubmittedError(
+                REASON_PRESERVED_FILES_MISSING,
+                f"The preserved file {path} cannot be read ({type(error).__name__}).",
+            ) from None
+        if not unchanged:
             raise NotResubmittedError(
                 REASON_PRESERVED_BYTES_CHANGED,
                 f"The preserved file {path} holds other bytes than the job queued.",
@@ -597,9 +611,14 @@ def _delivered(job: QueuedGraph, result: DeliveryResult) -> Outcome:
             RESUBMITTED,
             submission_id=submission_id,
         )
-    if result.exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED:
+    if result.exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED and result.receipt:
+        # The collector's final receipt rejects or fails the submission.
         return _not_resubmitted(
             job, REASON_SUBMISSION_NOT_SUCCEEDED, result.message, submission_id
+        )
+    if result.exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED:
+        return _pending(
+            job, result.exit_code, result.message, REASON_SUBMISSION_NOT_CONFIRMED
         )
     return _pending(job, result.exit_code, result.message)
 
@@ -675,8 +694,10 @@ class Resubmitter:
             resubmission = plan_resubmission(job)
         except NotResubmittedError as error:
             return _not_resubmitted(job, error.reason, error.message)
+        # A cleanup error after delivery must not keep the job from being
+        # recorded, so it is ignored, as backfill-orrery ignores its own.
         with tempfile.TemporaryDirectory(
-            prefix="microcosm-resubmit-graph-"
+            prefix="microcosm-resubmit-graph-", ignore_cleanup_errors=True
         ) as temporary:
             output = Path(temporary).resolve() / "inputs"
             completed = self.run_microcosm(resubmission.command(self.python, output))
