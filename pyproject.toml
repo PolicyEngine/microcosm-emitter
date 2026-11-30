@@ -135,6 +135,9 @@ ignore = [
 # Modules that run as command-line programs print their output, as in the
 # Public API.
 "src/microcosm_emitter/{cli,host/__main__}.py" = ["T201"]
+# `microcosm-emitter backfill-orrery` runs Microcosm's command with the
+# interpreter its --python names, never through a shell.
+"src/microcosm_emitter/cli.py" = ["S603"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["microcosm_emitter", "microcosm_emitter_interface"]
@@ -147,7 +150,8 @@ known-first-party = ["microcosm_emitter", "microcosm_emitter_interface"]
 # create_module runs, the Hub client's HfApi and CommitOperationAdd are
 # imported only by the functions in huggingface/service/hub.py that build them,
 # and the CLI imports the host's entry point only for `microcosm-emitter host`
-# and the event queue file reader only for `microcosm-emitter status`.
+# the event queue file reader only for `microcosm-emitter status`, and the
+# backfill module only for `microcosm-emitter backfill-orrery`.
 # Ruff's PLC0415 accepts in-function imports of these without a suppression. A
 # module belongs here only if no application module imports it at module level.
 banned-module-level-imports = [
@@ -155,6 +159,7 @@ banned-module-level-imports = [
     "huggingface_hub.HfApi",
     "microcosm_emitter.host.__main__",
     "microcosm_emitter.huggingface.service.module",
+    "microcosm_emitter.submissions.backfill",
     "microcosm_emitter.telemetry.service.module",
     "microcosm_emitter.telemetry.service.run_status",
 ]
