@@ -22,7 +22,6 @@ from microcosm_emitter.compatibility import SUPPORTED_PROTOCOL_VERSIONS
 from microcosm_emitter.host.contracts import ModuleContext
 from microcosm_emitter.host.runtime import ServiceRuntime
 from microcosm_emitter.huggingface.service.module import HuggingFaceModule
-from microcosm_emitter.orrery.service.module import OrreryModule
 from microcosm_emitter.telemetry.service.module import TelemetryModule
 from microcosm_emitter_interface.launcher import DEFAULT_COMMAND, start_emitter
 from microcosm_emitter_interface.protocol_fixtures import (
@@ -30,6 +29,7 @@ from microcosm_emitter_interface.protocol_fixtures import (
     materialize,
     protocol_fixtures,
 )
+from microcosm_emitter_interface.transport import LocalEmitterError
 
 #: SHA-256 of each released fixture file. A changed digest means a released
 #: message changed shape: add a fixture or a protocol version instead.
@@ -218,26 +218,40 @@ def test_telemetry_module_records_each_message_fixture(tmp_path, fixture):
         module.close(time.monotonic())
 
 
-def test_orrery_module_answers_each_query_fixture_in_order(tmp_path):
-    module = OrreryModule(
-        configuration_of("orrery", tmp_path), ModuleContext(os.getpid())
+def test_installed_command_skips_the_orrery_module_and_refuses_its_queries(tmp_path):
+    """Since 0.20.0 the emitter has no Orrery module.
+
+    An interface that still asks for it, with the recorded configuration, gets
+    an emitter without it, and the host refuses each Orrery query fixture as a
+    query to a module it did not load, so the interface's Orrery calls return
+    their unavailable results.
+    """
+    process = start_emitter(
+        {
+            "orrery": configuration_of("orrery", tmp_path),
+            "huggingface": configuration_of("huggingface", tmp_path),
+        },
+        command=shutil.which(DEFAULT_COMMAND),
     )
-    module.initialize()
     directory = tmp_path / "inputs"
     try:
-        for fixture in fixtures_of("orrery", "query"):
+        assert process.description["modules"] == ["huggingface"]
+        assert process.description["skipped_modules"] == ["orrery"]
+        queries = fixtures_of("orrery", "query")
+        assert queries
+        for fixture in queries:
             directory.mkdir(exist_ok=True)
             for name, text in fixture.files.items():
                 (directory / name).write_text(text)
-            response = module.query(
-                materialize(fixture, directory=directory, spool_path=tmp_path)
-            )
-            assert set(fixture.response_keys) <= set(response), fixture.name
-            receipt = response.get("receipt")
-            if receipt is not None:
-                assert receipt["status"] == "pending", fixture.name
+            with pytest.raises(LocalEmitterError):
+                process.transport.query(
+                    "orrery",
+                    materialize(fixture, directory=directory, spool_path=tmp_path),
+                    timeout=10,
+                )
     finally:
-        module.close(time.monotonic())
+        process.close()
+    assert process.process.wait(timeout=20) == 0
 
 
 def test_hugging_face_module_answers_each_query_fixture_in_order(tmp_path):

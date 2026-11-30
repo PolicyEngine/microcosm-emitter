@@ -65,9 +65,9 @@ def test_installed_distribution_includes_host_telemetry_and_migrations():
     modules = list(entry_points(group="microcosm.emitter.modules", name="telemetry"))
     assert len(modules) == 1
     assert modules[0].value == "microcosm_emitter.telemetry.service:create_module"
-    graphs = list(entry_points(group="microcosm.emitter.modules", name="orrery"))
-    assert len(graphs) == 1
-    assert graphs[0].value == "microcosm_emitter.orrery.service:create_module"
+    # Since 0.20.0 the emitter has no Orrery module: graph inputs go to the
+    # collector, and an interface that asks for the module starts without it.
+    assert list(entry_points(group="microcosm.emitter.modules", name="orrery")) == []
     hugging_face = list(
         entry_points(group="microcosm.emitter.modules", name="huggingface")
     )
@@ -75,7 +75,7 @@ def test_installed_distribution_includes_host_telemetry_and_migrations():
     assert (
         hugging_face[0].value == "microcosm_emitter.huggingface.service:create_module"
     )
-    assert find_spec("microcosm_emitter.orrery.client") is not None
+    assert find_spec("microcosm_emitter.orrery") is None
     assert find_spec("microcosm_emitter.host.__main__") is not None
     assert find_spec("microcosm_emitter.telemetry.client") is not None
     assert (
@@ -90,3 +90,15 @@ def test_installed_distribution_provides_the_emitter_command():
     assert len(commands) == 1
     assert commands[0].value == "microcosm_emitter.cli:main"
     assert commands[0].dist.name == EXPECTED_NAME
+
+
+def test_installed_distribution_has_no_graph_upload_command():
+    """`microcosm-emitter-publish-graph` uploaded graph documents to microcosm-runs.
+
+    Since 0.20.0 the emitter uploads no graph documents itself; uploads queued
+    before then go to the collector through `resubmit-queued-graphs`.
+    """
+    names = {command.name for command in entry_points(group="console_scripts")}
+    assert "microcosm-emitter-publish-graph" not in names
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["scripts"] == {"microcosm-emitter": "microcosm_emitter.cli:main"}
