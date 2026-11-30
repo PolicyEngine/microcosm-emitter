@@ -12,6 +12,7 @@ on a line of its own: the module's last name and its arguments.
 ``STAND_IN_MICROCOSM_FAULT`` makes a run misbehave:
 
 - ``refuse``: exit 2 with argparse's message, as Microcosm refuses an input;
+- ``no-output``: exit 0 having written nothing;
 - ``extra-file``: also write ``graph.orrery.json``, which Microcosm no
   longer writes;
 - ``no-schema``: write no ``graph.schema.json``;

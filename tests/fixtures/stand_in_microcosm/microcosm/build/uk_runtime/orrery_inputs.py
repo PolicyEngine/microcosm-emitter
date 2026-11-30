@@ -31,6 +31,8 @@ def main(arguments: list[str]) -> int:
     parsed = parser.parse_args(arguments)
     if (parsed.evidence is None) != (parsed.store is None):
         parser.error("--evidence and --store must be given together")
+    if stand_in.fault() == "no-output":
+        return 0
     if stand_in.fault() == "refuse":
         parser.error(REFUSAL)
     if parsed.store is not None and not parsed.store.is_dir():

@@ -147,7 +147,7 @@ known-first-party = ["microcosm_emitter", "microcosm_emitter_interface"]
 # points (the service packages) import their module's implementation only when
 # create_module runs, the Hub client's HfApi and CommitOperationAdd are
 # imported only by the functions in huggingface/service/hub.py that build them,
-# and the CLI imports the host's entry point only for `microcosm-emitter host`
+# and the CLI imports the host's entry point only for `microcosm-emitter host`,
 # the event queue file reader only for `microcosm-emitter status`, the
 # backfill module only for `microcosm-emitter backfill-orrery`, and the queued
 # graph module only for `microcosm-emitter resubmit-queued-graphs`, which

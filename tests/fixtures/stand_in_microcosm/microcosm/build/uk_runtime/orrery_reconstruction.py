@@ -24,6 +24,8 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--revision")
     parsed = parser.parse_args(arguments)
+    if stand_in.fault() == "no-output":
+        return 0
     if stand_in.fault() == "refuse":
         parser.error("UK Orrery reconstruction: graph.json exceeds the input limit.")
     declaration_path = parsed.build / "graph.json"

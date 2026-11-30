@@ -47,11 +47,19 @@ from microcosm_emitter.core.auth import (
     CollectorSession,
     GivenCollectorTokenError,
     UnreadableLoginError,
+    huggingface_token,
+)
+from microcosm_emitter.core.constants import (
+    COLLECTOR_TOKEN_EXPIRES_AT_VARIABLE,
+    COLLECTOR_TOKEN_ORIGIN_VARIABLE,
+    COLLECTOR_TOKEN_VARIABLE,
+    GIVEN_TOKEN_ORIGIN_ERROR,
 )
 from microcosm_emitter.huggingface.service.queue import sha256_file
 from microcosm_emitter.submissions.client import (
     CREDENTIAL_MISSING,
     CREDENTIAL_REJECTED,
+    OWNED_BY_ANOTHER_USER,
     SUBMIT_SCOPE,
     CollectorSubmissionClient,
 )
@@ -103,18 +111,41 @@ EXIT_MICROCOSM_FAILED: Final = 11
 EXIT_SUBMISSION_NOT_SUCCEEDED: Final = 12
 
 MISSING_CREDENTIAL_MESSAGE: Final = (
-    "No Hugging Face credential that can submit was found: set HF_TOKEN or "
-    "HUGGINGFACE_TOKEN, or run `hf auth login`. A collector token given in the "
-    "environment only writes telemetry; nothing was submitted."
+    "No Hugging Face credential was found: set HF_TOKEN or HUGGINGFACE_TOKEN, or "
+    "run `hf auth login`. Nothing was submitted."
+)
+#: Variable names, not secrets.
+GIVEN_TOKEN_VARIABLES_MESSAGE: Final = (
+    f"{COLLECTOR_TOKEN_VARIABLE}, {COLLECTOR_TOKEN_EXPIRES_AT_VARIABLE} and "
+    f"{COLLECTOR_TOKEN_ORIGIN_VARIABLE}"
+)
+GIVEN_TOKEN_MESSAGE: Final = (
+    f"{COLLECTOR_TOKEN_VARIABLE} is set, and while a collector token is given in "
+    "the environment the Hugging Face login is not used; that token only writes "
+    f"telemetry. Unset {GIVEN_TOKEN_VARIABLES_MESSAGE} to submit with the "
+    "login. Nothing was submitted."
+)
+UNUSABLE_GIVEN_TOKEN_MESSAGE: Final = (
+    "The collector token variables cannot be used ({reason}). Unset "
+    f"{GIVEN_TOKEN_VARIABLES_MESSAGE} to submit with the Hugging Face login. "
+    "Nothing was submitted."
 )
 UNREADABLE_LOGIN_MESSAGE: Final = (
     "The Hugging Face login saved by `hf auth login` could not be read "
     "({error_type}), and neither HF_TOKEN nor HUGGINGFACE_TOKEN is set; nothing "
     "was submitted."
 )
+#: The 403 a second Hugging Face user gets for a submission another created.
+OWNED_BY_ANOTHER_USER_MESSAGE: Final = (
+    "If another Hugging Face user already created the same submission "
+    "(submission_owned_by_another_user), it exists and only that user can "
+    "follow it: run the command again with that user's login."
+)
 REJECTED_CREDENTIAL_MESSAGE: Final = (
-    "The collector refused the Hugging Face credential: it lets only members of "
-    "the PolicyEngine organization submit. Nothing was submitted."
+    "The Hugging Face credential cannot be sent as a bearer token (it holds a "
+    "character such as a space or a line break), or the collector refused it: it "
+    "lets only members of the PolicyEngine organization submit. Nothing was "
+    "submitted."
 )
 
 
@@ -212,6 +243,16 @@ def microcosm_run(options: BackfillOptions) -> MicrocosmRun:
     schema = options.schema or directory / SCHEMA_NAME
     if options.schema is None and not os.path.lexists(schema):
         return _reconstruction(options)
+    evidence = options.evidence or directory / EVIDENCE_INDEX_NAME
+    for linked in (schema, evidence):
+        if linked.is_symlink():
+            # Microcosm reads the files beside each one, so a link would make
+            # it read another directory's.
+            raise BackfillRefusedError(
+                EXIT_BUILD_UNUSABLE,
+                f"{linked} is a symbolic link; name the file itself. Nothing was "
+                "submitted.",
+            )
     if options.revision is not None:
         error_message = (
             f"--revision is passed only to Microcosm's reconstruction tool, which "
@@ -224,7 +265,6 @@ def microcosm_run(options: BackfillOptions) -> MicrocosmRun:
             EXIT_BUILD_UNUSABLE,
             f"The graph schema {schema} is not a file; nothing was submitted.",
         )
-    evidence = options.evidence or directory / EVIDENCE_INDEX_NAME
     if not evidence.is_file():
         raise BackfillRefusedError(
             EXIT_BUILD_UNUSABLE,
@@ -241,15 +281,16 @@ def microcosm_run(options: BackfillOptions) -> MicrocosmRun:
             "it to compute the execution overlay; nothing was submitted. Pass "
             "--store if the build was given --graph-store.",
         )
+    # Absolute, not resolved, so Microcosm still sees and refuses a link.
     return MicrocosmRun(
         INPUTS_MODULE,
         (
             "--schema",
-            str(schema.resolve()),
+            str(schema.absolute()),
             "--evidence",
-            str(evidence.resolve()),
+            str(evidence.absolute()),
             "--store",
-            str(store.resolve()),
+            str(store.absolute()),
         ),
         reconstructs=False,
     )
@@ -265,10 +306,36 @@ def _reconstruction(options: BackfillOptions) -> MicrocosmRun:
                 "--schema as well for a build whose schema is elsewhere."
             )
             raise BackfillUsageError(error_message)
-    arguments = ["--build", str(options.directory.resolve())]
+    if os.path.lexists(options.directory / EVIDENCE_INDEX_NAME):
+        # Microcosm's reconstruction tool refuses a build that recorded
+        # execution evidence: its schema is somewhere else.
+        raise BackfillRefusedError(
+            EXIT_BUILD_UNUSABLE,
+            f"{options.directory} has {EVIDENCE_INDEX_NAME} but no {SCHEMA_NAME}; "
+            "pass --schema with the build's schema, which an interrupted build "
+            "keeps in its attempt directory. Nothing was submitted.",
+        )
+    arguments = ["--build", str(options.directory.absolute())]
     if options.revision is not None:
         arguments += ["--revision", options.revision]
     return MicrocosmRun(RECONSTRUCTION_MODULE, tuple(arguments), reconstructs=True)
+
+
+def inside_directory(path: Path, directory: Path) -> bool:
+    """Whether ``path`` is ``directory`` or lies beneath it.
+
+    Each existing ancestor of the resolved path is compared with
+    ``directory`` as a file, as Microcosm's reconstruction tool does, so
+    neither ``..``, a symbolic link, another letter case on a file system
+    that ignores case, nor another mount of the same directory hides it.
+    """
+    if not directory.is_dir():
+        return False
+    resolved = path.resolve()
+    return any(
+        ancestor.exists() and ancestor.samefile(directory)
+        for ancestor in (resolved, *resolved.parents)
+    )
 
 
 def _read_record(path: Path) -> dict[str, Any]:
@@ -284,7 +351,7 @@ def _read_record(path: Path) -> dict[str, Any]:
             if isinstance(record, dict):
                 return record
             reason = "does not hold a JSON object"
-    except (OSError, UnicodeDecodeError, ValueError) as error:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
         reason = f"cannot be read as JSON ({type(error).__name__})"
     raise BackfillRefusedError(
         EXIT_BUILD_UNUSABLE,
@@ -323,11 +390,45 @@ def collector_provenance(options: BackfillOptions) -> dict[str, Any]:
     """Return the submission's provenance, with no Hugging Face location.
 
     The build ID is the one the build's records name, or ``options.build_id``
-    when they name none; a given build ID must match a recorded one. The run
-    ID is ``options.run_id``, by default the build ID, as for a build that
-    was given no staging run ID. Raise ``BackfillRefusedError`` when the
-    build ID is unknown or the records and options disagree.
+    when they name none; a given build ID must match a recorded one. With
+    ``options.schema`` or ``options.evidence``, the records aren't read: an
+    output directory's ``build.json`` describes its last finished attempt,
+    not an interrupted one whose files are elsewhere, so the build ID must
+    be given. The run ID is ``options.run_id``, by default the build ID, as
+    for a build that was given no staging run ID. Raise
+    ``BackfillRefusedError`` when the build ID is unknown or the records and
+    options disagree.
     """
+    if options.schema is not None or options.evidence is not None:
+        build_id = _given_attempt_build_id(options)
+    else:
+        build_id = _recorded_build_id(options)
+    return {
+        "run_id": options.run_id or build_id,
+        "build_id": build_id,
+        "country_code": COUNTRY_CODE,
+        "release": options.release,
+        "huggingface": None,
+    }
+
+
+def _given_attempt_build_id(options: BackfillOptions) -> str:
+    """Return the build ID given for files named outside the build directory."""
+    if options.build_id is None:
+        raise BackfillRefusedError(
+            EXIT_BUILD_UNUSABLE,
+            "--schema or --evidence names files that need not belong to the "
+            f"attempt {options.directory}'s records describe, so those records "
+            "are not read: pass --build-id with the attempt's build ID. An "
+            "interrupted UK build records it in its attempt directory's "
+            "request.json, as attempt.build_id, with its run ID, for --run-id, as "
+            "attempt.run_id. Nothing was submitted.",
+        )
+    return options.build_id
+
+
+def _recorded_build_id(options: BackfillOptions) -> str:
+    """Return the build ID the build directory's records name, or the given one."""
     directory = options.directory
     recorded = recorded_build_ids(directory)
     distinct = sorted(set(recorded.values()))
@@ -356,13 +457,7 @@ def collector_provenance(options: BackfillOptions) -> dict[str, Any]:
         )
     else:
         build_id = options.build_id
-    return {
-        "run_id": options.run_id or build_id,
-        "build_id": build_id,
-        "country_code": COUNTRY_CODE,
-        "release": options.release,
-        "huggingface": None,
-    }
+    return build_id
 
 
 def _file_role(name: str, *, reconstructs: bool) -> str | None:
@@ -397,6 +492,33 @@ def planned_submission(
     upstream files; and the reconstruction tool's report, which is not
     submitted. Raise ``BackfillRefusedError`` otherwise.
     """
+    try:
+        files = _submitted_files(output, reconstructs=reconstructs)
+    except OSError as error:
+        raise BackfillRefusedError(
+            EXIT_MICROCOSM_FAILED,
+            f"What Microcosm's command wrote in {output} cannot be read "
+            f"({type(error).__name__}); nothing was submitted.",
+        ) from None
+    return PlannedSubmission(
+        kind=ORRERY_INPUTS_KIND,
+        body={
+            "contract_version": SUBMISSION_CONTRACT_VERSION,
+            "kind": ORRERY_INPUTS_KIND,
+            "licensed_data": LICENSED_DATA,
+            "provenance": dict(provenance),
+            "files": files,
+        },
+        local_paths={file["name"]: str(output / file["name"]) for file in files},
+    )
+
+
+def _submitted_files(output: Path, *, reconstructs: bool) -> list[dict[str, Any]]:
+    """Return the file entries of what Microcosm wrote, in name order.
+
+    Raise ``OSError`` when ``output`` cannot be read, and
+    ``BackfillRefusedError`` for a file the command never writes.
+    """
     roles = {}
     for entry in sorted(output.iterdir()):
         role = _file_role(entry.name, reconstructs=reconstructs)
@@ -416,7 +538,7 @@ def planned_submission(
                 EXIT_MICROCOSM_FAILED,
                 f"Microcosm's command wrote no {name}; nothing was submitted.",
             )
-    files = [
+    return [
         {
             "name": name,
             "role": role,
@@ -425,17 +547,6 @@ def planned_submission(
         }
         for name, role in roles.items()
     ]
-    return PlannedSubmission(
-        kind=ORRERY_INPUTS_KIND,
-        body={
-            "contract_version": SUBMISSION_CONTRACT_VERSION,
-            "kind": ORRERY_INPUTS_KIND,
-            "licensed_data": LICENSED_DATA,
-            "provenance": dict(provenance),
-            "files": files,
-        },
-        local_paths={name: str(output / name) for name in roles},
-    )
 
 
 @dataclass
@@ -508,6 +619,14 @@ def _check(
     delivery.checks += 1
     if check.status == "succeeded":
         return DeliveryResult(0, receipt=check.receipt)
+    if check.status in {"rejected", "failed"} and check.receipt is None:
+        # The collector refused the status or receipt request itself.
+        return DeliveryResult(
+            EXIT_SUBMISSION_NOT_SUCCEEDED,
+            f"The collector refused the request for submission {submission_id}'s "
+            f"status ({check.error_code}), so its final status is not known. "
+            "Nothing more was sent.",
+        )
     if check.status in {"rejected", "failed"}:
         rejection = check.rejection or {}
         detail = f": {rejection['message']}" if "message" in rejection else ""
@@ -530,28 +649,80 @@ def _refused(error_code: str | None) -> DeliveryResult:
     """Return the result of a submission the collector refused for good."""
     if error_code == CREDENTIAL_REJECTED:
         return DeliveryResult(EXIT_REJECTED_CREDENTIAL, REJECTED_CREDENTIAL_MESSAGE)
-    return DeliveryResult(
-        EXIT_SUBMISSION_NOT_SUCCEEDED,
-        f"The submission was refused ({error_code}); nothing was submitted.",
-    )
+    message = f"The submission was refused ({error_code}) and not completed."
+    if error_code == OWNED_BY_ANOTHER_USER:
+        message = f"{message} {OWNED_BY_ANOTHER_USER_MESSAGE}"
+    return DeliveryResult(EXIT_SUBMISSION_NOT_SUCCEEDED, message)
 
 
 def _timed_out(
     submission_id: str | None, last: str | None, timeout: float
 ) -> DeliveryResult:
-    """Return the result of a submission with no final status within ``timeout``."""
+    """Return the result when the next attempt would come after ``timeout``."""
     if submission_id is None:
         message = (
-            f"The collector did not take the submission within {timeout:g} "
-            f"seconds ({last}). Run the command again later."
+            f"The collector has not taken the submission ({last}), and the next "
+            f"attempt would come after the --timeout of {timeout:g} seconds. The "
+            "submission was not completed; run the command again later."
         )
     else:
         message = (
-            f"The collector accepted submission {submission_id} but reported no "
-            f"final status within {timeout:g} seconds ({last}). Run the command "
-            "again to keep waiting: it sends the same submission."
+            f"The collector accepted submission {submission_id} but has reported "
+            f"no final status ({last}), and the next check would come after the "
+            f"--timeout of {timeout:g} seconds. Run the command again to keep "
+            "waiting: with the same Microcosm checkout it sends the same "
+            "submission."
+        )
+    if last == OWNED_BY_ANOTHER_USER:
+        message = (
+            f"{message} Another Hugging Face user created this submission, so "
+            "only that user's login can read its status."
         )
     return DeliveryResult(EXIT_COLLECTOR_UNAVAILABLE, message)
+
+
+def _submitting_session(origin: str) -> CollectorSession | DeliveryResult:
+    """Return a session that exchanges the Hugging Face login for submitting.
+
+    A collector token given in the environment only writes telemetry, and
+    while one is given the session never uses the login, so that, or given
+    variables that cannot be used, is a result that ends the command.
+    """
+    try:
+        session = CollectorSession(origin, scope=SUBMIT_SCOPE)
+    except GivenCollectorTokenError as error:
+        reason = str(error)
+        if reason == GIVEN_TOKEN_ORIGIN_ERROR:
+            reason = f"{COLLECTOR_TOKEN_ORIGIN_VARIABLE} names another collector"
+        return DeliveryResult(
+            EXIT_MISSING_CREDENTIAL, UNUSABLE_GIVEN_TOKEN_MESSAGE.format(reason=reason)
+        )
+    if session.given_token is not None:
+        return DeliveryResult(EXIT_MISSING_CREDENTIAL, GIVEN_TOKEN_MESSAGE)
+    return session
+
+
+def login_problem(origin: str) -> DeliveryResult | None:
+    """Return why this machine cannot submit to ``origin``, or ``None``.
+
+    Checked before Microcosm's command runs, which can take a while: a given
+    collector token, unusable given-token variables, or no Hugging Face
+    login. The collector answers for the login only when it is exchanged,
+    after Microcosm's command runs.
+    """
+    session = _submitting_session(origin)
+    if isinstance(session, DeliveryResult):
+        return session
+    try:
+        credential = huggingface_token()
+    except UnreadableLoginError as error:
+        return DeliveryResult(
+            EXIT_MISSING_CREDENTIAL,
+            UNREADABLE_LOGIN_MESSAGE.format(error_type=error.error_type),
+        )
+    if not credential:
+        return DeliveryResult(EXIT_MISSING_CREDENTIAL, MISSING_CREDENTIAL_MESSAGE)
+    return None
 
 
 def deliver_to_collector(
@@ -566,10 +737,9 @@ def deliver_to_collector(
     ``loopback_uploads`` accepts signed upload URLs on a loopback host, for a
     development collector.
     """
-    try:
-        session = CollectorSession(origin, scope=SUBMIT_SCOPE)
-    except GivenCollectorTokenError:
-        return DeliveryResult(EXIT_MISSING_CREDENTIAL, MISSING_CREDENTIAL_MESSAGE)
+    session = _submitting_session(origin)
+    if isinstance(session, DeliveryResult):
+        return session
     client = CollectorSubmissionClient(
         origin,
         credential=session.credential,
