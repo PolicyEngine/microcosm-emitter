@@ -148,7 +148,14 @@ class TelemetryEventRecord(SpoolModel):
 
 
 class GraphPublicationJob(SpoolModel):
-    """Durable artifact delivery, independent of event retention and run IDs."""
+    """A graph upload to microcosm-runs that an emitter before 0.20.0 queued.
+
+    Those emitters delivered only ``pending`` jobs. Since 0.20.0 nothing uploads
+    them; ``microcosm-emitter resubmit-queued-graphs`` re-submits each to the
+    collector and sets ``status`` to ``resubmitted`` or ``not_resubmitted``.
+    The table stays at revision ``20261008_02`` so that every emitter release
+    on a machine keeps opening the event queue file.
+    """
 
     __tablename__ = "graph_publication_jobs"
     publication_id: Mapped[str] = mapped_column(Text, primary_key=True)

@@ -11,22 +11,6 @@ import importlib
 import pytest
 
 PUBLIC_NAMES = {
-    "microcosm_emitter.orrery.client": [
-        "INVALID_ARGUMENTS",
-        "UNAVAILABLE",
-        "GraphPublicationClient",
-        "GraphTransport",
-        "default_spool_path",
-        "publication_inventory",
-        "publish_graph",
-    ],
-    "microcosm_emitter.orrery.contracts": [
-        "ClaimedGraphPublication",
-        "PublicationFile",
-        "PublicationFileRole",
-        "PublicationInventory",
-        "PublicationReceipt",
-    ],
     "microcosm_emitter.telemetry.client": [
         "LocalTelemetryEmitter",
         "TelemetryRun",

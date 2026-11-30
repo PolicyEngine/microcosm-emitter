@@ -8,11 +8,11 @@ Every rule that governs `microcosm-emitter` is listed here with how it is enforc
 
 | Tier | enforced | ratcheted | advisory | doc-only | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| mechanical | 51 | 1 | 0 | 7 | 59 |
+| mechanical | 50 | 1 | 0 | 7 | 58 |
 | metric | 1 | 0 | 0 | 0 | 1 |
 | judgment | 0 | 0 | 0 | 0 | 0 |
 
-**Blocking:** 53 of 60 rules.
+**Blocking:** 52 of 59 rules.
 
 ## Gaps
 
@@ -24,7 +24,7 @@ Every rule that governs `microcosm-emitter` is listed here with how it is enforc
 - `emitter.process.feature-branches-and-pull-requests`: Push feature branches and open pull requests; never push to main directly, merge automatically or monitor queued checks.
 - `emitter.protocol.no-hosted-events-api`: Preserve the existing collector protocol, and do not add a general hosted events API.
 - `emitter.quality.toolchain`: Use uv, Python 3.13 or later, pytest and Ruff.
-- `emitter.tests.real-migrations-synthetic-credentials`: Tests use temporary databases created through real migrations, synthetic credentials and loopback network services, and contact no hosted collector through any client, including the HTTP clients of the submissions client and the Orrery queue, which tests/conftest.py does not intercept.
+- `emitter.tests.real-migrations-synthetic-credentials`: Tests use temporary databases created through real migrations, synthetic credentials and loopback network services, and contact no hosted collector through any client, including the HTTP client of the submissions client, which tests/conftest.py does not intercept.
 
 ### Advisory (checked but not blocking)
 
@@ -32,7 +32,6 @@ Every rule that governs `microcosm-emitter` is listed here with how it is enforc
 
 ### Unproven (no proof that the checker rejects a bad example)
 
-- `emitter.boundaries.graph-adapter-imports-no-service-code`
 - `emitter.boundaries.host-imports-no-domain-code`
 - `emitter.boundaries.interface-imports-only-the-standard-library`
 - `emitter.boundaries.public-credential-lookup`
@@ -59,7 +58,7 @@ Every rule that governs `microcosm-emitter` is listed here with how it is enforc
 
 ### Ratcheted (existing violations still tolerated)
 
-- `emitter.quality.inline-suppressions-only-shrink`: 140 remaining in `rules/baselines/noqa-comments.txt`
+- `emitter.quality.inline-suppressions-only-shrink`: 129 remaining in `rules/baselines/noqa-comments.txt`
 
 ### Exceptions and review dates
 
@@ -81,27 +80,22 @@ Every rule that governs `microcosm-emitter` is listed here with how it is enforc
 
 | Rule | Statement | Tier | Status | Blocking | Enforced by | CI | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `emitter.boundaries.graph-adapter-imports-no-service-code` | Graph adapters, the Orrery client and its contracts, import no service, database, authentication or HTTP code: inventory hashing, durable enqueue, receipt lookup and retries run in the separate local emitter service, and the client never falls back to writing the database directly. | mechanical | enforced | yes | pytest `tests/orrery/test_client.py`, `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
-| `emitter.boundaries.host-imports-no-domain-code` | The generic runtime, microcosm_emitter.host, imports no telemetry, Orrery, database or authentication code, no Microcosm, SQLAlchemy, Alembic or Hugging Face Hub module, and not the interface package. | mechanical | enforced | yes | pytest `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
+| `emitter.boundaries.host-imports-no-domain-code` | The generic runtime, microcosm_emitter.host, imports no telemetry, database or authentication code, no Microcosm, SQLAlchemy, Alembic or Hugging Face Hub module, and not the interface package. | mechanical | enforced | yes | pytest `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
 | `emitter.boundaries.interface-imports-only-the-standard-library` | The interface package imports only the standard library and itself, and importing it loads no microcosm_emitter module. | mechanical | enforced | yes | pytest `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
 | `emitter.boundaries.public-credential-lookup` | Code reads the Hugging Face credential through core.auth.huggingface_token; no module imports the private _huggingface_token. | mechanical | enforced | yes | pytest `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
-| `emitter.boundaries.shared-definitions-written-once` | What both packages use is defined once: the emitter's in-process clients reuse the interface's TelemetryRun, wire_value, Orrery publication types and default_spool_path rather than copies, and each hand-over failure code, command exit code and limit the packages share is assigned at module level exactly once across both. | mechanical | enforced | yes | pytest `tests/interface/test_in_process_clients.py`, `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
+| `emitter.boundaries.shared-definitions-written-once` | What both packages use is defined once: the emitter's in-process clients reuse the interface's TelemetryRun, wire_value and default_spool_path rather than copies, and each hand-over failure code, command exit code and limit the packages share is assigned at module level exactly once across both. | mechanical | enforced | yes | pytest `tests/interface/test_in_process_clients.py`, `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
 | `emitter.boundaries.telemetry-client-imports-no-service-code` | The telemetry client, microcosm_emitter.telemetry outside its service package, imports no service implementation, database or authentication module, and importing the public modules opens no socket, starts no process and creates no directory. | mechanical | enforced | yes | pytest `tests/test_boundaries.py` | `ci.yml:tests` | **unproven** |
 
 ```mermaid
 flowchart LR
-  r_emitter_boundaries_graph_adapter_imports_no_service_code("emitter.boundaries.graph-adapter-imports-no-service-code (enforced)")
-  e_pytest_tests_orrery_test_client_py__tests_test_boundaries_py["pytest tests/orrery/test_client.py, tests/test_boundaries.py"]
-  j_CI_ci_yml_tests["CI ci.yml:tests"]
   r_emitter_boundaries_host_imports_no_domain_code("emitter.boundaries.host-imports-no-domain-code (enforced)")
   e_pytest_tests_test_boundaries_py["pytest tests/test_boundaries.py"]
+  j_CI_ci_yml_tests["CI ci.yml:tests"]
   r_emitter_boundaries_interface_imports_only_the_standard_library("emitter.boundaries.interface-imports-only-the-standard-library (enforced)")
   r_emitter_boundaries_public_credential_lookup("emitter.boundaries.public-credential-lookup (enforced)")
   r_emitter_boundaries_shared_definitions_written_once("emitter.boundaries.shared-definitions-written-once (enforced)")
   e_pytest_tests_interface_test_in_process_clients_py__tests_test_boundaries_py["pytest tests/interface/test_in_process_clients.py, tests/test_boundaries.py"]
   r_emitter_boundaries_telemetry_client_imports_no_service_code("emitter.boundaries.telemetry-client-imports-no-service-code (enforced)")
-  r_emitter_boundaries_graph_adapter_imports_no_service_code --> e_pytest_tests_orrery_test_client_py__tests_test_boundaries_py
-  e_pytest_tests_orrery_test_client_py__tests_test_boundaries_py --> j_CI_ci_yml_tests
   r_emitter_boundaries_host_imports_no_domain_code --> e_pytest_tests_test_boundaries_py
   e_pytest_tests_test_boundaries_py --> j_CI_ci_yml_tests
   r_emitter_boundaries_interface_imports_only_the_standard_library --> e_pytest_tests_test_boundaries_py
@@ -137,8 +131,8 @@ flowchart LR
 
 | Rule | Statement | Tier | Status | Blocking | Enforced by | CI | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `emitter.distributions.artifacts-verified` | Every pull request builds both distributions, each wheel from its source archive, and checks them: twine check --strict passes; tools/check-installed.py finds one wheel and one source archive per distribution, refuses a source archive holding the rules tool, and installs the wheels into two clean environments outside the checkout without Hugging Face credentials; in the emitter's, Microcosm is absent, the project URL is the repository, importing the host and the Orrery client loads no database, Hugging Face, telemetry or service module, and telemetry-only, graph-only, combined and failing services start and record their events and graph jobs in an event queue database at Alembic revision 20261008_02; in a build's, which holds only the interface, the interface has no requirements and ships its protocol fixtures, and the installed emitter it starts reports the interface's version and the telemetry, Orrery and Hugging Face modules, accepts telemetry, an Orrery hand-over and a run-file staging request, and exits with status 0, after which the interface's version call reports the interface's version and protocol version 1 and its status call lists the run the build recorded. | mechanical | enforced | yes | CI job `build-packages`, `tests` | `ci.yml:build-packages`, `ci.yml:tests` | — |
-| `emitter.distributions.exactly-two-at-one-version` | The repository publishes exactly two distributions, always together and at one version: microcosm-emitter, which installs the generic host and its required telemetry with no extras, and the dependency-free microcosm-emitter-interface, which microcosm-emitter==X requires at ==X; there are no standalone telemetry packages, optional telemetry installs or further distributions. | mechanical | enforced | yes | pytest `tests/test_package_names.py` | `ci.yml:tests` | **unproven** |
+| `emitter.distributions.artifacts-verified` | Every pull request builds both distributions, each wheel from its source archive, and checks them: twine check --strict passes; tools/check-installed.py finds one wheel and one source archive per distribution, refuses a source archive holding the rules tool, and installs the wheels into two clean environments outside the checkout without Hugging Face credentials; in the emitter's, Microcosm is absent, the project URL is the repository, importing the host loads no database, Hugging Face or telemetry module, the emitter has no Orrery module, and telemetry-only, combined (telemetry with the Hugging Face module, which creates its hand-over database) and failing services start and record their events in an event queue database at Alembic revision 20261008_02; in a build's, which holds only the interface, the interface has no requirements and ships its protocol fixtures, and the installed emitter it starts, asked for the telemetry, Orrery and Hugging Face modules, reports the interface's version and the telemetry and Hugging Face modules, accepts telemetry and a run-file staging request, answers the interface's Orrery calls as unavailable, and exits with status 0, after which the interface's version call reports the interface's version and protocol version 1 and its status call lists the run the build recorded. | mechanical | enforced | yes | CI job `build-packages`, `tests` | `ci.yml:build-packages`, `ci.yml:tests` | — |
+| `emitter.distributions.exactly-two-at-one-version` | The repository publishes exactly two distributions, always together and at one version: microcosm-emitter, which installs the generic host and its required telemetry with no extras, and the dependency-free microcosm-emitter-interface, which microcosm-emitter==X requires at ==X; there are no standalone telemetry packages, optional telemetry installs or further distributions. Since 0.20.0 microcosm-emitter installs no Orrery module and no command but microcosm-emitter. | mechanical | enforced | yes | pytest `tests/test_package_names.py` | `ci.yml:tests` | **unproven** |
 | `emitter.distributions.lock-only-merges-release-nothing` | A Dependabot pull request that changes only uv.lock needs no changelog fragment, since it changes no published package's requirements, and a merge without fragments releases nothing: tools/update-version.sh changes no file and push.yaml makes no version commit, so nothing is tagged or published. | mechanical | enforced | yes | pytest `tests/test_dependabot.py` | `ci.yml:tests` | **unproven** |
 | `emitter.distributions.one-build-script` | Only tools/check-artifacts.sh builds the distributions, with one uv build --all-packages into a dist directory it removes beforehand and no --clear, no workflow runs uv build itself, and tools/check-installed.py checks the interface wheel apart from the emitter. | mechanical | enforced | yes | pytest `tests/test_workflows.py` | `ci.yml:tests` | **unproven** |
 | `emitter.distributions.release-credentials` | In push.yaml only the publish job, in the pypi environment, may request an OpenID Connect token, and the workflow reads no secrets but APP_ID and APP_PRIVATE_KEY, once each, for the GitHub App token that commits the version. | mechanical | enforced | yes | pytest `tests/test_workflows.py` | `ci.yml:tests` | **unproven** |
@@ -185,7 +179,7 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `emitter.protocol.collector-contract` | The installed wheels deliver telemetry to the collector at the commit tools/check-collector.sh pins, with a disposable PostgreSQL database: events become dashboard documents, rejected identities register nothing, a lost acknowledgement is retried without duplicates, and blocked outcomes and supplied failure codes survive. | mechanical | enforced | yes | pytest `tests/test_collector_contract.py` | `ci.yml:collector` | **unproven** |
 | `emitter.protocol.command-outputs-recorded-and-read` | Each emitter command the interface runs, version, status and telemetry-token, has a recorded output in the interface's fixtures/commands/ that its typed call parses, and this emitter's installed command prints exactly the recorded keys and answers each call, including the documented failures a test can bring about with the real command: status exits 8 and 9, and telemetry-token exits 2 to 6. | mechanical | enforced | yes | pytest `tests/interface/test_command_contracts.py` | `ci.yml:tests` | **unproven** |
-| `emitter.protocol.every-fixture-sent-and-answered` | Every protocol fixture has an interface test that produces it, from a typed call, a module configuration or a host request, and this emitter answers each one: the telemetry, Orrery and Hugging Face modules handle their message and query fixtures, the installed command starts from the launch fixture and answers hello with at least the recorded keys, and the host routes each envelope fixture to its module. | mechanical | enforced | yes | pytest `tests/interface/test_client_messages.py`, `tests/interface/test_host_protocol.py`, `tests/interface/test_in_process_clients.py`, `tests/interface/test_protocol_fixtures.py` | `ci.yml:tests` | **unproven** |
+| `emitter.protocol.every-fixture-sent-and-answered` | Every protocol fixture has an interface test that produces it, from a typed call, a module configuration or a host request, and this emitter answers each one: the telemetry and Hugging Face modules handle their message and query fixtures; the installed command, which since 0.20.0 has no Orrery module, starts without it from the Orrery configuration fixture and refuses each Orrery query fixture as a query to a module it did not load; it starts from the launch fixture's recorded arguments, whose standard input names only the Orrery module, once the Hugging Face module is added; and it answers hello with at least the recorded keys, and the host routes each envelope fixture to its module. | mechanical | enforced | yes | pytest `tests/interface/test_client_messages.py`, `tests/interface/test_host_protocol.py`, `tests/interface/test_in_process_clients.py`, `tests/interface/test_protocol_fixtures.py` | `ci.yml:tests` | **unproven** |
 | `emitter.protocol.no-hosted-events-api` | Preserve the existing collector protocol, and do not add a general hosted events API. | mechanical | doc-only | no | nothing | — | — |
 | `emitter.protocol.released-fixtures-unchanged` | A released protocol fixture is never edited or removed, since each one's SHA-256 is pinned, and every fixture's protocol version is one this emitter accepts. | mechanical | enforced | yes | pytest `tests/interface/test_protocol_fixtures.py` | `ci.yml:tests` | **unproven** |
 | `emitter.protocol.trusted-collector-origins` | Every trusted collector origin is a bare HTTPS origin that a module configuration selects as itself, with or without a trailing slash. | mechanical | enforced | yes | pytest `tests/test_collector_origin.py` | `ci.yml:tests` | **unproven** |
@@ -224,7 +218,7 @@ flowchart LR
 | Rule | Statement | Tier | Status | Blocking | Enforced by | CI | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `emitter.tests.no-ambient-credentials-or-hosted-collector` | Tests never use ambient Hugging Face credentials, and never send a telemetry or authentication request to a hosted collector: an autouse fixture in tests/conftest.py removes the Hugging Face credential variables, gives each test a temporary Hugging Face home, and fails a test whose telemetry or authentication request names a host other than loopback. | mechanical | enforced | yes | CI job `tests` | `ci.yml:tests` | — |
-| `emitter.tests.real-migrations-synthetic-credentials` | Tests use temporary databases created through real migrations, synthetic credentials and loopback network services, and contact no hosted collector through any client, including the HTTP clients of the submissions client and the Orrery queue, which tests/conftest.py does not intercept. | mechanical | doc-only | no | nothing | — | — |
+| `emitter.tests.real-migrations-synthetic-credentials` | Tests use temporary databases created through real migrations, synthetic credentials and loopback network services, and contact no hosted collector through any client, including the HTTP client of the submissions client, which tests/conftest.py does not intercept. | mechanical | doc-only | no | nothing | — | — |
 
 ```mermaid
 flowchart LR
@@ -242,7 +236,7 @@ flowchart LR
 
 | Rule | Statement | Tier | Status | Blocking | Enforced by | CI | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `emitter.quality.backfill-runs-microcosm-ruff-exemption` | microcosm_emitter.cli, which runs as a command-line program, may start another program (S603), for `microcosm-emitter backfill-orrery`, which runs Microcosm's command with the Python interpreter its --python option names and never uses a shell; every other Ruff rule applies to it. | mechanical | enforced | yes | ruff per-file ignore of S603 for `src/microcosm_emitter/cli.py` | `ci.yml:quality` | — |
+| `emitter.quality.backfill-runs-microcosm-ruff-exemption` | microcosm_emitter.cli, which runs as a command-line program, may start another program (S603), for `microcosm-emitter backfill-orrery` and `microcosm-emitter resubmit-queued-graphs`, which run Microcosm's command with the Python interpreter their --python option names and never use a shell; every other Ruff rule applies to it. | mechanical | enforced | yes | ruff per-file ignore of S603 for `src/microcosm_emitter/cli.py` | `ci.yml:quality` | — |
 | `emitter.quality.command-line-scripts-ruff-exemptions` | Command-line scripts under scripts/ may print their output (T201), run other programs (S603, S607) and use today's date (DTZ011); every other Ruff rule applies to them. | mechanical | enforced | yes | ruff per-file ignore of DTZ011, S603, S607, T201 for `scripts/**` | `ci.yml:quality` | — |
 | `emitter.quality.inline-suppressions-only-shrink` | The total number of inline suppressions may not grow. Every suppression directive Ruff applies in a tracked Python file (a # noqa; Ruff's ruff: ignore, disable and file-ignore forms; a file-level ruff: noqa or flake8: noqa on its own line; and the isort directives that switch off import sorting) is listed in rules/baselines/noqa-comments.txt, one entry per directive as `<path>: <codes>`, and the total may not grow against the base branch: a pull request may add a suppression only by removing another. The check counts directives only, so it does not stop a swap at the same total, a rename, or a code added to an existing comment. | mechanical | ratcheted | yes | quality guard `noqa-comments` | `pr.yaml:rules` | yes |
 | `emitter.quality.installed-checks-ruff-exemptions` | The installed-artifact checks (tools/check-installed.py, tools/installed-smoke.py and tools/installed-interface-smoke.py) assert, as tests do (S101), and import inside each check to test what that import loads (PLC0415). | mechanical | enforced | yes | ruff per-file ignore of PLC0415, S101 for `tools/{check-installed,installed-smoke,installed-interface-smoke}.py` | `ci.yml:quality` | — |

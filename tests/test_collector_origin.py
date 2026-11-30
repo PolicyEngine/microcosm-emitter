@@ -2,7 +2,6 @@
 
 import os
 import re
-import time
 
 import pytest
 from given_token import GIVEN_COLLECTOR_TOKEN, given_token_variables, set_variables
@@ -25,7 +24,6 @@ from microcosm_emitter.core.constants import (
 from microcosm_emitter.host.contracts import ModuleContext
 from microcosm_emitter.huggingface.service import module as huggingface_module
 from microcosm_emitter.huggingface.service.module import HuggingFaceModule
-from microcosm_emitter.orrery.service.module import OrreryModule
 from microcosm_emitter.telemetry.client import TelemetryRun
 from microcosm_emitter.telemetry.service.module import TelemetryModule
 
@@ -41,12 +39,6 @@ def telemetry_module(tmp_path, context: ModuleContext, **settings) -> TelemetryM
             **settings,
         },
         context,
-    )
-
-
-def orrery_module(tmp_path, context: ModuleContext, **settings) -> OrreryModule:
-    return OrreryModule(
-        {"spool_path": str(tmp_path / "graphs.sqlite3"), **settings}, context
     )
 
 
@@ -164,15 +156,10 @@ def test_modules_treat_an_empty_development_url_as_unset(
 ) -> None:
     context = ModuleContext(os.getpid())
     telemetry = telemetry_module(tmp_path, context, **settings)
-    graph = orrery_module(tmp_path, context, **settings)
     telemetry.initialize()
     try:
-        graph.initialize()
-        try:
-            assert context.services["collector_session"].origin == expected_origin
-            assert telemetry.delivery.collector_url == expected_origin
-        finally:
-            graph.close(0)
+        assert context.services["collector_session"].origin == expected_origin
+        assert telemetry.delivery.collector_url == expected_origin
     finally:
         telemetry.close(0)
 
@@ -185,12 +172,6 @@ def test_modules_refuse_an_untrusted_configured_origin(tmp_path) -> None:
             ModuleContext(os.getpid()),
             collector_origin=untrusted_origin,
         ).initialize()
-    with pytest.raises(ValueError, match=UNTRUSTED_COLLECTOR_ORIGIN_ERROR):
-        orrery_module(
-            tmp_path,
-            ModuleContext(os.getpid()),
-            collector_origin=untrusted_origin,
-        ).initialize()
 
 
 def test_every_module_without_a_setting_uses_the_production_collector(
@@ -198,24 +179,19 @@ def test_every_module_without_a_setting_uses_the_production_collector(
 ) -> None:
     context = ModuleContext(os.getpid())
     telemetry = telemetry_module(tmp_path, context)
-    graph = orrery_module(tmp_path, context)
     hugging_face = submitting_huggingface_module(tmp_path, context)
     telemetry.initialize()
     try:
-        graph.initialize()
+        hugging_face.initialize()
         try:
-            hugging_face.initialize()
-            try:
-                shared_origin = context.services["collector_session"].origin
-                assert shared_origin == PRODUCTION_COLLECTOR_URL
-                assert telemetry.delivery.collector_url == shared_origin
-                assert hugging_face.collector_delivery is not None
-                assert hugging_face.collector_delivery.client.origin == shared_origin
-                assert submission_session_origins == [shared_origin]
-            finally:
-                hugging_face.close(0)
+            shared_origin = context.services["collector_session"].origin
+            assert shared_origin == PRODUCTION_COLLECTOR_URL
+            assert telemetry.delivery.collector_url == shared_origin
+            assert hugging_face.collector_delivery is not None
+            assert hugging_face.collector_delivery.client.origin == shared_origin
+            assert submission_session_origins == [shared_origin]
         finally:
-            graph.close(0)
+            hugging_face.close(0)
     finally:
         telemetry.close(0)
 
@@ -227,26 +203,21 @@ def test_every_module_sends_to_the_same_configured_origin(
     telemetry = telemetry_module(
         tmp_path, context, collector_origin=CLOUD_RUN_COLLECTOR_URL
     )
-    graph = orrery_module(tmp_path, context, collector_origin=CLOUD_RUN_COLLECTOR_URL)
     hugging_face = submitting_huggingface_module(
         tmp_path, context, collector_origin=CLOUD_RUN_COLLECTOR_URL
     )
     telemetry.initialize()
     try:
-        graph.initialize()
+        hugging_face.initialize()
         try:
-            hugging_face.initialize()
-            try:
-                shared_origin = context.services["collector_session"].origin
-                assert shared_origin == CLOUD_RUN_COLLECTOR_URL
-                assert telemetry.delivery.collector_url == shared_origin
-                assert hugging_face.collector_delivery is not None
-                assert hugging_face.collector_delivery.client.origin == shared_origin
-                assert submission_session_origins == [shared_origin]
-            finally:
-                hugging_face.close(0)
+            shared_origin = context.services["collector_session"].origin
+            assert shared_origin == CLOUD_RUN_COLLECTOR_URL
+            assert telemetry.delivery.collector_url == shared_origin
+            assert hugging_face.collector_delivery is not None
+            assert hugging_face.collector_delivery.client.origin == shared_origin
+            assert submission_session_origins == [shared_origin]
         finally:
-            graph.close(0)
+            hugging_face.close(0)
     finally:
         telemetry.close(0)
 
@@ -340,88 +311,52 @@ def test_collector_submissions_refuse_an_unusable_origin_at_start(
 def test_an_unusable_given_token_stops_the_emitter_at_start(
     tmp_path, monkeypatch, capsys, variables, named_variable
 ) -> None:
-    # The origin variable is only compared: each module still resolves its
-    # own origin. The host stops at the first module whose start fails, so
-    # whichever of these comes first says why, before opening its database.
+    # The origin variable is only compared: the module still resolves its
+    # own origin. The host stops at the first module whose start fails, and
+    # the telemetry module says why before opening its database.
     set_variables(monkeypatch, variables)
-    for module, database in (
-        (
-            telemetry_module(
-                tmp_path,
-                ModuleContext(os.getpid()),
-                development_collector_url=DEVELOPMENT_COLLECTOR_URL,
-            ),
-            "events.sqlite3",
-        ),
-        (
-            orrery_module(
-                tmp_path,
-                ModuleContext(os.getpid()),
-                development_collector_url=DEVELOPMENT_COLLECTOR_URL,
-            ),
-            "graphs.sqlite3",
-        ),
-    ):
-        with pytest.raises(ValueError, match=named_variable) as refusal:
-            module.initialize()
-
-        error = capsys.readouterr().err
-        assert "The Microcosm emitter cannot start" in error
-        assert named_variable in error
-        assert GIVEN_COLLECTOR_TOKEN not in error + str(refusal.value)
-        assert not (tmp_path / database).exists()
-
-
-def test_orrery_sends_a_given_token_only_to_the_collector_and_ends_it_alone(
-    tmp_path, monkeypatch
-) -> None:
-    set_variables(monkeypatch, given_token_variables(DEVELOPMENT_COLLECTOR_URL))
-    context = ModuleContext(os.getpid())
-    telemetry = telemetry_module(
-        tmp_path, context, development_collector_url=DEVELOPMENT_COLLECTOR_URL
-    )
-    # The Orrery module gets its credential from the collector session, and
-    # sends it to its publication origin: by default another service.
-    (tmp_path / "default").mkdir()
-    (tmp_path / "collector").mkdir()
-    publishing_elsewhere = orrery_module(
-        tmp_path / "default",
-        context,
+    module = telemetry_module(
+        tmp_path,
+        ModuleContext(os.getpid()),
         development_collector_url=DEVELOPMENT_COLLECTOR_URL,
     )
-    publishing_to_the_collector = orrery_module(
-        tmp_path / "collector",
-        context,
-        development_collector_url=DEVELOPMENT_COLLECTOR_URL,
-        publication_origin=DEVELOPMENT_COLLECTOR_URL,
-    )
-    modules = (telemetry, publishing_elsewhere, publishing_to_the_collector)
-    for module in modules:
+    with pytest.raises(ValueError, match=named_variable) as refusal:
         module.initialize()
-    try:
-        # Withheld on purpose, which Orrery's jobs record as
-        # `credential_withheld_from_destination`, not as a missing login.
-        assert publishing_elsewhere.delivery.credential() == (
-            "withheld_from_destination",
-            None,
-        )
-        credential = publishing_to_the_collector.delivery.credential()
-        assert credential == ("ok", GIVEN_COLLECTOR_TOKEN)
-        # Printed, the session's answer and its given token leave the token out.
-        printed = repr(credential) + repr(telemetry.delivery.session.given_token)
-        assert GIVEN_COLLECTOR_TOKEN not in printed
 
-        # Orrery received a 401: the token ends for Orrery, not for telemetry.
-        publishing_to_the_collector.delivery.invalidate_credential()
+    error = capsys.readouterr().err
+    assert "The Microcosm emitter cannot start" in error
+    assert named_variable in error
+    assert GIVEN_COLLECTOR_TOKEN not in error + str(refusal.value)
+    assert not (tmp_path / "events.sqlite3").exists()
 
-        assert publishing_to_the_collector.delivery.credential() == (
-            "token_rejected",
-            None,
-        )
-        assert telemetry.delivery.session.credential() == (
-            "ok",
-            GIVEN_COLLECTOR_TOKEN,
-        )
-    finally:
-        for module in modules:
-            module.close(time.monotonic())
+
+def test_a_given_token_is_sent_only_to_the_collector_and_ends_per_session(
+    monkeypatch,
+) -> None:
+    """A caller that sends the credential elsewhere gets no given token.
+
+    Since 0.20.0 no module sends it to another destination; the session still
+    withholds a given token from one, and a 401 ends it only for the session
+    that received it.
+    """
+    set_variables(monkeypatch, given_token_variables(DEVELOPMENT_COLLECTOR_URL))
+    elsewhere = CollectorSession(
+        DEVELOPMENT_COLLECTOR_URL, destination="https://elsewhere.example"
+    )
+    to_the_collector = CollectorSession(
+        DEVELOPMENT_COLLECTOR_URL, destination=DEVELOPMENT_COLLECTOR_URL
+    )
+    other_session = CollectorSession(DEVELOPMENT_COLLECTOR_URL)
+
+    assert elsewhere.credential() == ("withheld_from_destination", None)
+    credential = to_the_collector.credential()
+    assert credential == ("ok", GIVEN_COLLECTOR_TOKEN)
+    # Printed, the session's answer and its given token leave the token out.
+    assert GIVEN_COLLECTOR_TOKEN not in repr(credential) + repr(
+        to_the_collector.given_token
+    )
+
+    to_the_collector.invalidate()
+
+    assert to_the_collector.credential() == ("token_rejected", None)
+    assert other_session.credential() == ("ok", GIVEN_COLLECTOR_TOKEN)

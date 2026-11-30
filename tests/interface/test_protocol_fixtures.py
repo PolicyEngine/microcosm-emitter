@@ -308,7 +308,7 @@ def test_installed_command_answers_the_hello_fixture(tmp_path):
     """The answer has at least the recorded keys; a newer emitter may add more."""
     (fixture,) = fixtures_of("host", "hello")
     process = start_emitter(
-        {"orrery": configuration_of("orrery", tmp_path)},
+        {"huggingface": configuration_of("huggingface", tmp_path)},
         command=shutil.which(DEFAULT_COMMAND),
     )
     try:
@@ -343,7 +343,13 @@ def socket_directory():
 
 
 def test_installed_command_starts_from_the_launch_fixture(tmp_path, socket_directory):
-    """The recorded arguments and standard input start this emitter's host."""
+    """The recorded arguments and standard input start this emitter's host.
+
+    The recorded standard input names only the Orrery module, which this
+    emitter skips since 0.20.0, as the recorded arguments ask; with no other
+    module the host would refuse to start, so the Hugging Face module's
+    configuration fixture is added beside it.
+    """
     (launch,) = fixtures_of("host", "launch")
     socket_path = socket_directory / "service.sock"
     launched = materialize(
@@ -353,6 +359,10 @@ def test_installed_command_starts_from_the_launch_fixture(tmp_path, socket_direc
         socket_path=socket_path,
         parent_pid=os.getpid(),
     )
+    standard_input = {
+        **launched["standard_input"],
+        "huggingface": configuration_of("huggingface", tmp_path),
+    }
     process = subprocess.Popen(
         [shutil.which(DEFAULT_COMMAND), *launched["arguments"]],
         stdin=subprocess.PIPE,
@@ -360,7 +370,7 @@ def test_installed_command_starts_from_the_launch_fixture(tmp_path, socket_direc
         start_new_session=True,
     )
     try:
-        process.stdin.write(json.dumps(launched["standard_input"]).encode())
+        process.stdin.write(json.dumps(standard_input).encode())
         process.stdin.close()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -371,7 +381,8 @@ def test_installed_command_starts_from_the_launch_fixture(tmp_path, socket_direc
             except OSError:
                 time.sleep(0.05)
         hello = json.loads(raw_request(socket_path, {"action": "hello"}))
-        assert hello["modules"] == sorted(launched["standard_input"])
+        assert hello["modules"] == ["huggingface"]
+        assert hello["skipped_modules"] == sorted(launched["standard_input"])
         assert raw_request(socket_path, {"action": "close"}) == b"ok\n"
         assert process.wait(timeout=20) == 0
     finally:

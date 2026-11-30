@@ -147,7 +147,7 @@ GIVEN_TOKEN_ORIGIN_ERROR: Final = (
     "settings resolve (without a `collector_origin` or `development_collector_url` "
     "setting, the origin that `microcosm-emitter version` prints)"
 )
-# Printed by the telemetry or Orrery module, whichever the host starts first:
+# Printed by the telemetry module when the host starts it:
 # the host itself prints only a fixed startup failure, and exits.
 GIVEN_TOKEN_START_ERROR_MESSAGE: Final = (
     # A message, not a secret.

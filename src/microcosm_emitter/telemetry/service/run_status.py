@@ -127,11 +127,11 @@ def read_run_statuses(path: Path) -> list[RunStatus]:
     ``UnusableEventQueueFileError`` when the file cannot be read as an event
     queue file.
     """
-    _require_readable_file(path)
+    require_readable_file(path)
     engine = create_read_only_engine(path)
     try:
         with engine.connect() as connection:
-            _require_known_revision(connection)
+            require_known_revision(connection)
             rows = connection.execute(
                 select(
                     TelemetryRunRecord.run_id,
@@ -145,9 +145,9 @@ def read_run_statuses(path: Path) -> list[RunStatus]:
                 .order_by(TelemetryRunRecord.run_id, TelemetryRunRecord.producer_id)
             ).all()
     except SQLAlchemyError as error:
-        raise UnusableEventQueueFileError(*_database_problem(error)) from None
+        raise UnusableEventQueueFileError(*database_problem(error)) from None
     except OSError as error:
-        raise UnusableEventQueueFileError(*_os_problem(error)) from None
+        raise UnusableEventQueueFileError(*os_problem(error)) from None
     finally:
         engine.dispose()
     return [
@@ -162,7 +162,7 @@ def read_run_statuses(path: Path) -> list[RunStatus]:
     ]
 
 
-def _require_readable_file(path: Path) -> None:
+def require_readable_file(path: Path) -> None:
     """Refuse a missing path, anything but a regular file, and an unreadable file.
 
     SQLite would report a file this user may not read only as one it cannot
@@ -173,14 +173,14 @@ def _require_readable_file(path: Path) -> None:
     except (FileNotFoundError, NotADirectoryError):
         raise MissingEventQueueFileError from None
     except OSError as error:
-        raise UnusableEventQueueFileError(*_os_problem(error)) from None
+        raise UnusableEventQueueFileError(*os_problem(error)) from None
     if not stat.S_ISREG(details.st_mode):
         raise UnusableEventQueueFileError(Problem.NOT_AN_EVENT_QUEUE_FILE)
     if not os.access(path, os.R_OK):
         raise UnusableEventQueueFileError(Problem.PERMISSION_DENIED)
 
 
-def _require_known_revision(connection: Connection) -> None:
+def require_known_revision(connection: Connection) -> None:
     """Refuse a database without a migration revision, or with an unknown one.
 
     The event queue history of this emitter lacks the revision of a hand-over
@@ -196,7 +196,7 @@ def _require_known_revision(connection: Connection) -> None:
         )
 
 
-def _database_problem(error: SQLAlchemyError) -> tuple[Problem, str | None]:
+def database_problem(error: SQLAlchemyError) -> tuple[Problem, str | None]:
     """Name a database error by SQLite's error code.
 
     The driver's exception carries the code's name; the emitter's modules do
@@ -210,7 +210,8 @@ def _database_problem(error: SQLAlchemyError) -> tuple[Problem, str | None]:
     return Problem.UNREADABLE, name or type(error).__name__
 
 
-def _os_problem(error: OSError) -> tuple[Problem, str | None]:
+def os_problem(error: OSError) -> tuple[Problem, str | None]:
+    """Name an operating-system error: permission denied, or the error's type."""
     if isinstance(error, PermissionError):
         return Problem.PERMISSION_DENIED, None
     return Problem.UNREADABLE, type(error).__name__

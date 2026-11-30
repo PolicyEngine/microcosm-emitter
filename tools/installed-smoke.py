@@ -11,8 +11,8 @@ def host_smoke() -> None:
 
     Microcosm must not be installed; SQLAlchemy, Alembic and huggingface_hub must
     be installed but not imported by the host; importing the host must not import
-    the telemetry package, and importing the Orrery client must not import the
-    core or Orrery service packages.
+    the telemetry or core packages; and the emitter must have no Orrery package,
+    since 0.20.0.
     """
     from microcosm_emitter.host.client import SocketClient
     from microcosm_emitter.host.launcher import start_service
@@ -29,11 +29,8 @@ def host_smoke() -> None:
         assert find_spec(name) is not None, name
         assert name not in sys.modules, name
     assert "microcosm_emitter.telemetry" not in sys.modules
-    from microcosm_emitter.orrery.client import GraphPublicationClient
-
-    assert GraphPublicationClient
     assert "microcosm_emitter.core" not in sys.modules
-    assert "microcosm_emitter.orrery.service" not in sys.modules
+    assert find_spec("microcosm_emitter.orrery") is None
 
 
 def telemetry_smoke() -> None:
@@ -85,55 +82,19 @@ def telemetry_smoke() -> None:
         spool.close()
 
 
-def graph_only_smoke() -> None:
-    """Publish a graph through a service that runs only the Orrery module.
-
-    The inventory must have no run ID, the publication must be pending, the
-    service process must exit with 0, and the publication queue must still hold
-    the publication as pending.
-    """
-    from microcosm_emitter.orrery.client import GraphPublicationClient, publish_graph
-    from microcosm_emitter.orrery.service.queue import GraphPublicationQueue
-
-    path = Path.cwd() / "graph-only.sqlite3"
-    directory = Path.cwd() / "graph-only"
-    directory.mkdir()
-    (directory / "graph.orrery.json").write_text('{"synthetic":true}')
-    client = GraphPublicationClient.start(
-        spool_path=path,
-        development_collector_url="http://127.0.0.1:1",
-        publication_origin="http://127.0.0.1:1",
-        startup_timeout=10,
-    )
-    assert client.available
-    try:
-        inventory = client.inventory(directory, {"graph.orrery.json": "graph"})
-        assert inventory is not None
-        assert "run_id" not in inventory
-        receipt = publish_graph(directory, inventory, client=client, wait_seconds=0)
-        assert receipt["status"] == "pending"
-    finally:
-        handle = client._handle
-        client.close()
-        assert handle.process.wait(timeout=20) == 0
-    queue = GraphPublicationQueue(path)
-    try:
-        assert queue.receipt(inventory["publication_id"])["status"] == "pending"
-    finally:
-        queue.close()
-
-
 def combined_smoke() -> None:
-    """Run the telemetry and Orrery modules in one service sharing one database.
+    """Run the telemetry and Hugging Face modules in one service.
 
-    After a stage, a blocked status and a graph publication, the service process
-    must exit with 0 and the run's last queued event must be the blocked one.
+    After a stage and a blocked status, the service process must exit with 0,
+    the run's last queued event must be the blocked one, and the Hugging Face
+    module must have created its hand-over database from the packaged
+    migrations.
     """
     from microcosm_emitter.host.launcher import start_services
-    from microcosm_emitter.orrery.client import GraphPublicationClient, publish_graph
     from microcosm_emitter.telemetry.client import LocalTelemetryEmitter, TelemetryRun
 
     path = Path.cwd() / "combined.sqlite3"
+    handovers = Path.cwd() / "combined.handovers.sqlite3"
     run = TelemetryRun("combined-test", "UK", "installed")
     handle = start_services(
         {
@@ -142,18 +103,10 @@ def combined_smoke() -> None:
                 "spool_path": str(path),
                 "development_collector_url": "http://127.0.0.1:1",
             },
-            "orrery": {
-                "spool_path": str(path),
-                "development_collector_url": "http://127.0.0.1:1",
-                "publication_origin": "http://127.0.0.1:1",
-            },
+            "huggingface": {"handover_database_path": str(handovers)},
         },
         startup_timeout=10,
     )
-    client = GraphPublicationClient(handle.client.for_module("orrery"))
-    directory = Path.cwd() / "combined-graph"
-    directory.mkdir()
-    (directory / "graph.orrery.json").write_text('{"synthetic":true}')
     try:
         emitter = LocalTelemetryEmitter(
             run=run,
@@ -164,16 +117,10 @@ def combined_smoke() -> None:
         emitter.stage("hf_download")
         emitter.block(phase="preflight", blocking_gate_ids=["check"])
         handle.client.ping()
-        inventory = client.inventory(directory, {"graph.orrery.json": "graph"})
-        assert inventory is not None
-        assert (
-            publish_graph(directory, inventory, client=client, wait_seconds=0)["status"]
-            == "pending"
-        )
     finally:
-        client.close()
         emitter.close()
         assert handle.process.wait(timeout=20) == 0
+    assert handovers.is_file()
     from microcosm_emitter.telemetry.service.spool import EventSpool
 
     spool = EventSpool(path)
@@ -231,6 +178,5 @@ def coded_failure_smoke() -> None:
 if __name__ == "__main__":
     host_smoke()
     telemetry_smoke()
-    graph_only_smoke()
     combined_smoke()
     coded_failure_smoke()
