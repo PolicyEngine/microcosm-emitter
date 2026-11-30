@@ -60,6 +60,7 @@ EXIT_COLLECTOR_UNAVAILABLE = 5
 EXIT_NO_EVENT_QUEUE_FILE = 8
 EXIT_UNUSABLE_EVENT_QUEUE_FILE = 9
 EXIT_MICROCOSM_FAILED = 11
+EXIT_SUBMISSION_NOT_SUCCEEDED = 12
 
 
 def sha256(payload: bytes) -> str:
@@ -847,3 +848,32 @@ def test_a_telemetry_only_collector_token_stops_the_command_before_microcosm(
     assert capsys.readouterr().err
     assert microcosm.runs() == []
     assert job(path, PUBLICATION_ID).status == "pending"
+
+
+def test_a_refused_status_request_leaves_the_job_as_it_was(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    """The collector accepted the submission but gave no final status for it.
+
+    Only a final receipt that rejects or fails the submission records the job
+    not_resubmitted; without one its row stays as it was, for a later run.
+    """
+    upload = queued_upload(tmp_path)
+    path = event_queue_file(tmp_path, upload)
+    collector.status_answers = [422]
+
+    exit_code = resubmit(path, collector=collector)
+
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED
+    [submission_id] = collector.submissions
+    assert submission_id in captured.err
+    assert "not known" in captured.err
+    [report] = reports(captured.out)
+    assert (report["status"], report["reason"]) == (
+        "pending",
+        "submission_not_confirmed",
+    )
+    recorded = job(path, PUBLICATION_ID)
+    assert recorded.status == "pending"
+    assert recorded.receipt["error_code"] == "publication_http_403"
