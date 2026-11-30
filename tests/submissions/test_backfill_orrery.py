@@ -228,9 +228,17 @@ def test_running_again_sends_the_same_submission_and_uploads_nothing_again(
     assert json.loads(capsys.readouterr().out)["status"] == "succeeded"
 
 
-def test_path_options_name_the_schema_evidence_and_store_of_an_interrupted_build(
-    tmp_path, collector, microcosm, operator_login
-):
+#: An interrupted attempt's build ID, which only its attempt directory's
+#: ``request.json`` records.
+INTERRUPTED_BUILD_ID = "uk-full-20261001T090000Z-5e6f7a8b"
+
+
+def interrupted_attempt(tmp_path):
+    """Make a build directory whose finished attempt is not the interrupted one.
+
+    ``build.json`` names ``BUILD_ID``, a finished attempt; the interrupted
+    attempt's files and ``request.json`` are in the store's attempt directory.
+    """
     build = tmp_path / "build"
     build.mkdir()
     (build / "build.json").write_text(json.dumps({"build_id": BUILD_ID}))
@@ -238,16 +246,33 @@ def test_path_options_name_the_schema_evidence_and_store_of_an_interrupted_build
     (attempt / "graph-evidence").mkdir(parents=True)
     (attempt / "graph.schema.json").write_bytes(b'{"extensions": {}}')
     (attempt / "graph-evidence/execution.evidence.json").write_bytes(b'{"runs": []}')
-    collector.finish_on_completion = SUCCEEDED
+    request = {"attempt": {"build_id": INTERRUPTED_BUILD_ID, "run_id": "uk-run-9"}}
+    (attempt / "request.json").write_text(json.dumps(request))
+    return build, attempt
 
-    exit_code = backfill(
-        build,
+
+def attempt_paths(tmp_path, attempt):
+    return [
         "--schema",
         attempt / "graph.schema.json",
         "--evidence",
         attempt / "graph-evidence/execution.evidence.json",
         "--store",
         tmp_path / "store",
+    ]
+
+
+def test_path_options_name_the_schema_evidence_and_store_of_an_interrupted_build(
+    tmp_path, collector, microcosm, operator_login
+):
+    build, attempt = interrupted_attempt(tmp_path)
+    collector.finish_on_completion = SUCCEEDED
+
+    exit_code = backfill(
+        build,
+        *attempt_paths(tmp_path, attempt),
+        "--build-id",
+        INTERRUPTED_BUILD_ID,
         collector=collector,
     )
 
@@ -261,6 +286,23 @@ def test_path_options_name_the_schema_evidence_and_store_of_an_interrupted_build
     assert options["--store"] == str((tmp_path / "store").resolve())
     _, body = only_submission(collector)
     assert {file["role"] for file in body["files"]} == {"schema", "execution_overlay"}
+    # The build directory's record names another attempt, so it isn't read.
+    assert body["provenance"]["build_id"] == INTERRUPTED_BUILD_ID
+
+
+def test_path_options_need_the_attempts_build_id_given(
+    tmp_path, collector, microcosm, operator_login, capsys
+):
+    build, attempt = interrupted_attempt(tmp_path)
+
+    exit_code = backfill(build, *attempt_paths(tmp_path, attempt), collector=collector)
+
+    error = capsys.readouterr().err
+    assert exit_code == EXIT_BUILD_UNUSABLE
+    assert "--build-id" in error
+    assert "request.json" in error
+    assert microcosm.runs() == []
+    assert collector.created == []
 
 
 def test_a_schema_without_recorded_execution_is_refused_before_microcosm_runs(
@@ -727,6 +769,25 @@ def test_keep_inputs_inside_the_build_directory_is_refused(
     assert not (build / "kept-inputs").exists()
 
 
+@pytest.mark.usefixtures("operator_login")
+def test_keep_inputs_inside_the_build_directory_spelled_in_other_case_is_refused(
+    tmp_path, collector, microcosm, capsys
+):
+    build = finished_build(tmp_path)
+    other_case = build.parent / build.name.upper()
+    if not other_case.exists():
+        pytest.skip("The file system tells names apart by case.")
+
+    exit_code = backfill(
+        build, "--keep-inputs", other_case / "kept-inputs", collector=collector
+    )
+
+    assert exit_code == EXIT_USAGE_ERROR
+    assert "--keep-inputs" in capsys.readouterr().err
+    assert microcosm.runs() == []
+    assert not (build / "kept-inputs").exists()
+
+
 def test_keep_inputs_naming_an_existing_path_is_refused(
     tmp_path, collector, microcosm, operator_login, capsys
 ):
@@ -976,8 +1037,10 @@ def test_unusable_given_token_variables_are_named(
 
     error = capsys.readouterr().err
     assert exit_code == EXIT_MISSING_CREDENTIAL
+    assert "must be set together" in error
     assert GIVEN_TOKEN_VARIABLES[1] in error
     assert "synthetic-telemetry-token" not in error
+    assert microcosm.runs() == []
 
 
 @pytest.mark.usefixtures("operator_login")
