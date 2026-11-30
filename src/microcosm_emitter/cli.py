@@ -388,7 +388,7 @@ def resubmit_queued_graphs(
 
     path = event_queue_file(arguments.event_queue_file)
     try:
-        jobs = GraphJobs.open(path)
+        jobs = GraphJobs.open(path, writable=not arguments.dry_run)
     except MissingEventQueueFileError:
         print(NO_EVENT_QUEUE_FILE_MESSAGE.format(path=path), file=sys.stderr)
         return EXIT_NO_EVENT_QUEUE_FILE

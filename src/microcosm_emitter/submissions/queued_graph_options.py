@@ -28,9 +28,11 @@ RESUBMIT_DESCRIPTION: Final = (
     "build's content store, and submit the schema, overlay and upstream files "
     "as for backfill-orrery, naming the build its request.json records. A job "
     "is recorded resubmitted, or not_resubmitted with a reason; files are kept. "
-    "Prints one JSON object per job. Exits 0 when no job stays pending, else "
-    "with the first such job's code: 3 or 4 for the login (stopping at once), "
-    "5 for the collector, 11 for Microcosm; 8 and 9 as for status."
+    "Prints one JSON object per job; a failure that may pass leaves the job's "
+    "row as it was. Exits 0 when no job meets such a failure, else 3 without a "
+    "usable login (checked first) or the first such job's code: 4 for a "
+    "refused login (stopping at once), 5 for the collector, 11 for Microcosm; "
+    "8 and 9 as for status (9 also for a file a real run may not write)."
 )
 
 

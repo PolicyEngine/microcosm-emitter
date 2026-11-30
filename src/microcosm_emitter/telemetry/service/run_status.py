@@ -65,6 +65,13 @@ class Problem(Enum):
     PERMISSION_DENIED = (
         "The event queue file at {path} cannot be read: permission denied."
     )
+    #: ``resubmit-queued-graphs`` records each job in the file, outside a dry
+    #: run, and this user may not write it.
+    NOT_WRITABLE = (
+        "The event queue file at {path} cannot be written: permission denied. "
+        "resubmit-queued-graphs records each job's outcome in it; --dry-run "
+        "only reads it."
+    )
     #: Not a regular file, not a SQLite database, or a database without a
     #: migration revision.
     NOT_AN_EVENT_QUEUE_FILE = "The file at {path} is not an event queue file."

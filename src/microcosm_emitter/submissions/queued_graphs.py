@@ -51,6 +51,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from microcosm_emitter.core.collector_origin import resolve_collector_origin
 from microcosm_emitter.core.database import (
+    create_read_only_engine,
     create_spool_engine,
     create_spool_session_factory,
 )
@@ -86,24 +87,28 @@ NOT_RESUBMITTED: Final = "not_resubmitted"
 #: A dry run's report for a job it would submit; never recorded.
 PLANNED: Final = "planned"
 
-#: Why a job is recorded ``not_resubmitted``.
-PRESERVED_FILES_MISSING: Final = "preserved_files_missing"
-PRESERVED_BYTES_CHANGED: Final = "preserved_bytes_changed"
-NO_RECORDED_EXECUTION: Final = "no_recorded_execution"
-CONTENT_STORE_MISSING: Final = "content_store_missing"
-ATTEMPT_RECORD_UNUSABLE: Final = "attempt_record_unusable"
-BUILD_NOT_NAMED: Final = "build_not_named"
-MICROCOSM_REFUSED: Final = "microcosm_refused"
-SUBMISSION_NOT_SUCCEEDED: Final = "submission_not_succeeded"
+#: Why a job is recorded ``not_resubmitted``. (The Hugging Face module's
+#: hand-over codes include ``PRESERVED_FILES_MISSING`` with another value, so
+#: these names carry a prefix.)
+REASON_PRESERVED_FILES_MISSING: Final = "preserved_files_missing"
+REASON_PRESERVED_BYTES_CHANGED: Final = "preserved_bytes_changed"
+REASON_NO_RECORDED_EXECUTION: Final = "no_recorded_execution"
+REASON_CONTENT_STORE_MISSING: Final = "content_store_missing"
+REASON_ATTEMPT_RECORD_UNUSABLE: Final = "attempt_record_unusable"
+REASON_BUILD_NOT_NAMED: Final = "build_not_named"
+REASON_MICROCOSM_REFUSED: Final = "microcosm_refused"
+REASON_SUBMISSION_NOT_SUCCEEDED: Final = "submission_not_succeeded"
 #: Why a job stays ``pending``: Microcosm's command could not run or failed,
 #: or, by the command's exit code, the delivery could not finish.
-MICROCOSM_FAILED: Final = "microcosm_failed"
+REASON_MICROCOSM_FAILED: Final = "microcosm_failed"
 PENDING_REASONS: Final = {
     EXIT_MISSING_CREDENTIAL: "credential_missing",
     EXIT_REJECTED_CREDENTIAL: "credential_rejected",
     EXIT_COLLECTOR_UNAVAILABLE: "collector_unavailable",
 }
 #: Exit codes after which no other job is tried: each job would fail the same.
+#: The login is checked before the first job, so in practice only a login the
+#: collector refuses stops the command here.
 STOPPING_EXIT_CODES: Final = frozenset(
     {EXIT_MISSING_CREDENTIAL, EXIT_REJECTED_CREDENTIAL}
 )
@@ -146,9 +151,10 @@ class QueuedGraph:
 class Outcome:
     """How one job ended, as the command prints it and records it.
 
-    ``exit_code`` is the command's exit code for a job left ``pending``, and
-    0 otherwise. ``record`` is false for a job whose recorded status stays as
-    it is: one left pending, a dry run's, or one already re-submitted.
+    ``exit_code`` is the command's exit code after a failure that may pass,
+    which leaves the job's row and ``status`` as they were, and 0 otherwise.
+    ``record`` is false for a job whose row stays as it is: one after such a
+    failure, a dry run's, or one already re-submitted.
     """
 
     publication_id: str
@@ -208,12 +214,14 @@ class GraphJobs:
         self._has_jobs = has_jobs
 
     @classmethod
-    def open(cls, path: Path) -> GraphJobs:
+    def open(cls, path: Path, *, writable: bool = True) -> GraphJobs:
         """Open the event queue file at ``path`` to read and record its graph jobs.
 
-        Raise ``MissingEventQueueFileError`` when nothing exists at ``path``,
-        and ``UnusableEventQueueFileError`` when the file cannot be read and
-        written as an event queue file.
+        Without ``writable``, for a dry run, the file is opened in SQLite's
+        read-only mode and nothing can be recorded. Raise
+        ``MissingEventQueueFileError`` when nothing exists at ``path``, and
+        ``UnusableEventQueueFileError`` when the file cannot be read (or, if
+        ``writable``, written) as an event queue file.
         """
         from microcosm_emitter.telemetry.service.run_status import (
             Problem,
@@ -225,9 +233,11 @@ class GraphJobs:
         )
 
         require_readable_file(path)
-        if not os.access(path, os.W_OK):
-            raise UnusableEventQueueFileError(Problem.PERMISSION_DENIED)
-        engine = create_spool_engine(path)
+        if writable and not os.access(path, os.W_OK):
+            raise UnusableEventQueueFileError(Problem.NOT_WRITABLE)
+        engine = (
+            create_spool_engine(path) if writable else create_read_only_engine(path)
+        )
         try:
             with engine.connect() as connection:
                 require_known_revision(connection)
@@ -279,6 +289,9 @@ class GraphJobs:
 
         The row changes only while its status is the one ``job`` was read
         with, so a job another process recorded meanwhile is left as it is.
+        Only the status is compared: an earlier emitter's failed upload
+        attempt on a ``pending`` job, which changes its receipt and attempt
+        count but not its status, is replaced by this record.
         """
         with self._sessions.begin() as session:
             changed = session.scalar(
@@ -306,32 +319,33 @@ def _inventory_roles(job: QueuedGraph) -> dict[str, str]:
     directory = job.directory
     if not directory.is_dir():
         raise NotResubmittedError(
-            PRESERVED_FILES_MISSING,
+            REASON_PRESERVED_FILES_MISSING,
             f"The preserved directory {directory} does not exist.",
         )
     files = job.inventory.get("files")
     if not isinstance(files, list) or not files:
         raise NotResubmittedError(
-            PRESERVED_FILES_MISSING, "The job's inventory lists no files."
+            REASON_PRESERVED_FILES_MISSING, "The job's inventory lists no files."
         )
     roles = {}
     for listed in files:
         name = listed.get("name") if isinstance(listed, dict) else None
         if not isinstance(name, str) or Path(name).name != name:
             raise NotResubmittedError(
-                PRESERVED_FILES_MISSING, "The job's inventory lists an unusable file."
+                REASON_PRESERVED_FILES_MISSING,
+                "The job's inventory lists an unusable file.",
             )
         path = directory / name
         if path.is_symlink() or not path.is_file():
             raise NotResubmittedError(
-                PRESERVED_FILES_MISSING,
+                REASON_PRESERVED_FILES_MISSING,
                 f"The preserved file {path} is missing or not a regular file.",
             )
         if path.stat().st_size != listed.get("bytes") or sha256_file(
             path
         ) != listed.get("sha256"):
             raise NotResubmittedError(
-                PRESERVED_BYTES_CHANGED,
+                REASON_PRESERVED_BYTES_CHANGED,
                 f"The preserved file {path} holds other bytes than the job queued.",
             )
         roles[name] = listed.get("role")
@@ -361,7 +375,7 @@ def _read_attempt_record(path: Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError, ValueError) as error:
         reason = f"cannot be read as JSON ({type(error).__name__})"
     raise NotResubmittedError(
-        ATTEMPT_RECORD_UNUSABLE,
+        REASON_ATTEMPT_RECORD_UNUSABLE,
         f"The attempt record {path} {reason}, so the build is not known.",
     )
 
@@ -395,14 +409,14 @@ def recorded_provenance(path: Path) -> dict[str, Any]:
     named_build, named_run = attempt.get("build_id"), attempt.get("run_id")
     if named_build is None and named_run is None:
         raise NotResubmittedError(
-            BUILD_NOT_NAMED,
+            REASON_BUILD_NOT_NAMED,
             f"The attempt record {path} names neither a build ID nor a run ID.",
         )
     build_id = named_run if named_build is None else named_build
     run_id = build_id if named_run is None else named_run
     if not _accepted_identifiers(build_id, run_id):
         raise NotResubmittedError(
-            ATTEMPT_RECORD_UNUSABLE,
+            REASON_ATTEMPT_RECORD_UNUSABLE,
             f"The attempt record {path} names a build ID or run ID that the "
             "collector does not accept.",
         )
@@ -435,12 +449,12 @@ def plan_resubmission(job: QueuedGraph) -> Resubmission:
     roles = _inventory_roles(job)
     if roles.get(SCHEMA_NAME) != SCHEMA_ROLE:
         raise NotResubmittedError(
-            PRESERVED_FILES_MISSING,
+            REASON_PRESERVED_FILES_MISSING,
             f"The job's inventory lists no {SCHEMA_NAME} with the role schema.",
         )
     if roles.get(EVIDENCE_INDEX_NAME) != INDEX_ROLE:
         raise NotResubmittedError(
-            NO_RECORDED_EXECUTION,
+            REASON_NO_RECORDED_EXECUTION,
             f"The job lists no {EVIDENCE_INDEX_NAME}: the build recorded no "
             "execution, so it has no execution overlay, and the collector makes "
             "no Orrery document from its schema alone.",
@@ -449,7 +463,7 @@ def plan_resubmission(job: QueuedGraph) -> Resubmission:
     store = attempts.parent
     if attempts.name not in ATTEMPTS_DIRECTORIES or not store.is_dir():
         raise NotResubmittedError(
-            CONTENT_STORE_MISSING,
+            REASON_CONTENT_STORE_MISSING,
             f"The preserved directory {job.directory} is not in a build's graph "
             "store (<store>/uk-full-attempts/<attempt>/orrery-publication), so "
             "the content store Microcosm needs for the execution overlay is not "
@@ -465,7 +479,9 @@ def plan_resubmission(job: QueuedGraph) -> Resubmission:
     try:
         run = microcosm_run(options)
     except BackfillRefusedError as error:
-        raise NotResubmittedError(PRESERVED_FILES_MISSING, error.message) from None
+        raise NotResubmittedError(
+            REASON_PRESERVED_FILES_MISSING, error.message
+        ) from None
     return Resubmission(command=run.command, provenance=provenance)
 
 
@@ -493,10 +509,14 @@ def _not_resubmitted(
 def _pending(
     job: QueuedGraph, exit_code: int, message: str | None, reason: str | None = None
 ) -> Outcome:
+    """Return the outcome of a failure that may pass: the job's row stays as it is.
+
+    That is ``pending``, or ``not_resubmitted`` for a job named to try again.
+    """
     return Outcome(
         job.publication_id,
         str(job.directory),
-        PENDING,
+        job.status,
         reason=reason or PENDING_REASONS.get(exit_code, "unexpected_failure"),
         message=message,
         exit_code=exit_code,
@@ -525,7 +545,7 @@ def _microcosm_inputs(
     if completed.returncode == MICROCOSM_REFUSAL_STATUS:
         return _not_resubmitted(
             job,
-            MICROCOSM_REFUSED,
+            REASON_MICROCOSM_REFUSED,
             _last_line(completed.stderr)
             or "Microcosm's inputs command refused the job's files.",
         )
@@ -535,12 +555,14 @@ def _microcosm_inputs(
             EXIT_MICROCOSM_FAILED,
             f"Microcosm's command exited with status {completed.returncode}; "
             "the job stays pending.",
-            MICROCOSM_FAILED,
+            REASON_MICROCOSM_FAILED,
         )
     try:
         return planned_submission(output, provenance, reconstructs=False)
     except BackfillRefusedError as error:
-        return _pending(job, EXIT_MICROCOSM_FAILED, error.message, MICROCOSM_FAILED)
+        return _pending(
+            job, EXIT_MICROCOSM_FAILED, error.message, REASON_MICROCOSM_FAILED
+        )
 
 
 def _delivered(job: QueuedGraph, result: DeliveryResult) -> Outcome:
@@ -557,7 +579,7 @@ def _delivered(job: QueuedGraph, result: DeliveryResult) -> Outcome:
         )
     if result.exit_code == EXIT_SUBMISSION_NOT_SUCCEEDED:
         return _not_resubmitted(
-            job, SUBMISSION_NOT_SUCCEEDED, result.message, submission_id
+            job, REASON_SUBMISSION_NOT_SUCCEEDED, result.message, submission_id
         )
     return _pending(job, result.exit_code, result.message)
 
@@ -586,26 +608,23 @@ class Resubmitter:
     def run(
         self,
         jobs: GraphJobs,
-        publication_id: str | None,
+        selected: list[QueuedGraph],
         report: Reporter,
-    ) -> int | None:
-        """Handle every pending job, or the one ``publication_id`` names.
+    ) -> int:
+        """Handle each of the ``selected`` jobs of ``jobs``, in turn.
 
         Each outcome is recorded unless it is to stay as it is, then passed
         to ``report`` with whether its record was written as asked. Return
-        0 when no job stays pending, else the first such job's exit code; a
-        missing or refused login stops at once, since every later job would
-        fail the same. Return ``None`` when ``publication_id`` names no job.
+        0 when no job met a failure that may pass, else the first such job's
+        exit code; a refused login stops at once, since every later job would
+        fail the same.
         """
-        selected = jobs.select(publication_id)
-        if publication_id is not None and not selected:
-            return None
         exit_code = 0
         for job in selected:
             outcome = self.resubmit(job)
             recorded = jobs.record(job, outcome) if outcome.record else True
             report(outcome, recorded=recorded)
-            if outcome.status == PENDING:
+            if outcome.exit_code:
                 exit_code = exit_code or outcome.exit_code
                 if outcome.exit_code in STOPPING_EXIT_CODES:
                     break
@@ -647,7 +666,7 @@ class Resubmitter:
                     EXIT_MICROCOSM_FAILED,
                     f"Microcosm's interpreter {self.python} could not be run "
                     f"({type(completed).__name__}); the job stays pending.",
-                    MICROCOSM_FAILED,
+                    REASON_MICROCOSM_FAILED,
                 )
             planned = _microcosm_inputs(job, completed, output, resubmission.provenance)
             if isinstance(planned, Outcome):
@@ -675,12 +694,25 @@ def run_command(
     """Run `microcosm-emitter resubmit-queued-graphs` on the file's jobs.
 
     ``arguments`` are the command's parsed options. Each job's JSON object goes
-    to ``out``, and its message, if any, to ``err``. Return the exit code, or
-    ``None`` when ``--publication-id`` names no job.
+    to ``out``, and its message, if any, to ``err``. Unless it is a dry run,
+    the login is checked before Microcosm's command runs for any job, as for
+    backfill-orrery. Return the exit code, or ``None`` when
+    ``--publication-id`` names no job.
     """
-    from microcosm_emitter.submissions.backfill import deliver_to_collector
+    from microcosm_emitter.submissions.backfill import (
+        deliver_to_collector,
+        login_problem,
+    )
 
+    selected = jobs.select(arguments.publication_id)
+    if arguments.publication_id is not None and not selected:
+        return None
     origin = arguments.collector_origin or resolve_collector_origin()
+    if not arguments.dry_run and any(job.status != RESUBMITTED for job in selected):
+        problem = login_problem(origin)
+        if problem is not None:
+            err(problem.message or "")
+            return problem.exit_code
 
     def deliver(planned: PlannedSubmission) -> DeliveryResult:
         return deliver_to_collector(
@@ -700,4 +732,4 @@ def run_command(
     resubmitter = Resubmitter(
         arguments.python, run_microcosm, None if arguments.dry_run else deliver
     )
-    return resubmitter.run(jobs, arguments.publication_id, report)
+    return resubmitter.run(jobs, selected, report)
