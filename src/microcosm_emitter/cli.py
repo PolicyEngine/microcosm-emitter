@@ -50,6 +50,11 @@ from microcosm_emitter.compatibility import (
     VersionReport,
 )
 from microcosm_emitter.core.constants import TELEMETRY_SCOPE
+from microcosm_emitter.submissions.queued_graph_options import (
+    RESUBMIT_DESCRIPTION,
+    RESUBMIT_HELP,
+    add_resubmit_arguments,
+)
 from microcosm_emitter_interface.commands import (
     EXIT_COLLECTOR_UNAVAILABLE,
     EXIT_LIFETIME_UNSUPPORTED,
@@ -64,9 +69,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from microcosm_emitter.core.auth import ExchangeFailureResult
-    from microcosm_emitter.submissions.backfill import DeliveryResult, MicrocosmRun
+    from microcosm_emitter.submissions.backfill import MicrocosmRun
     from microcosm_emitter.submissions.planning import PlannedSubmission
-    from microcosm_emitter.submissions.queued_graphs import Outcome
 
 DISTRIBUTION_NAME = "microcosm-emitter"
 
@@ -174,18 +178,6 @@ RESUBMIT_UNEXPECTED_FAILURE: Final = (
     "Not every queued graph upload was handled: an unexpected {error_type} "
     "occurred, and jobs not yet recorded stay pending. Its details are not "
     "printed, because they can contain the credential."
-)
-RESUBMIT_DESCRIPTION: Final = (
-    "Re-submit graph uploads that emitters before 0.20.0 queued for "
-    "microcosm-runs, which never accepts them, to the collector: for each "
-    "pending job, or the one --publication-id names, run Microcosm's inputs "
-    "command (--python) on its preserved schema and evidence index with the "
-    "build's content store, and submit the schema, overlay and upstream files "
-    "as for backfill-orrery, naming the build its request.json records. A job "
-    "is recorded resubmitted, or not_resubmitted with a reason; files are kept. "
-    "Prints one JSON object per job. Exits 0 when no job stays pending, else "
-    "with the first such job's code: 3 or 4 for the login (stopping at once), "
-    "5 for the collector, 11 for Microcosm; 8 and 9 as for status."
 )
 EVENT_QUEUE_FILE_HELP: Final = (
     "The event queue file. Without it, the default path for this process's "
@@ -387,8 +379,7 @@ def resubmit_queued_graphs(
     each job's message go to standard error. A missing or unusable event
     queue file exits 8 or 9, as for `status`.
     """
-    from microcosm_emitter.submissions.backfill import deliver_to_collector
-    from microcosm_emitter.submissions.queued_graphs import GraphJobs, Resubmitter
+    from microcosm_emitter.submissions.queued_graphs import GraphJobs, run_command
     from microcosm_emitter.telemetry.service.run_status import (
         MissingEventQueueFileError,
         UnusableEventQueueFileError,
@@ -404,31 +395,14 @@ def resubmit_queued_graphs(
     except UnusableEventQueueFileError as error:
         print(error.message(path), file=sys.stderr)
         return EXIT_UNUSABLE_EVENT_QUEUE_FILE
-    origin = arguments.collector_origin or _collector_origin(None)
-
-    def deliver(planned: PlannedSubmission) -> DeliveryResult:
-        return deliver_to_collector(
-            planned,
-            origin,
-            loopback_uploads=arguments.collector_origin is not None,
-            timeout=arguments.timeout,
-        )
-
-    def report(outcome: Outcome, *, recorded: bool) -> None:
-        print(json.dumps(outcome.report()), flush=True)
-        if outcome.message:
-            print(outcome.message, file=sys.stderr)
-        if not recorded:
-            changed = (
-                f"Graph job {outcome.publication_id} was recorded by another process."
-            )
-            print(changed, file=sys.stderr)
-
-    resubmitter = Resubmitter(
-        arguments.python, _relay_microcosm, None if arguments.dry_run else deliver
-    )
     try:
-        exit_code = resubmitter.run(jobs, arguments.publication_id, report)
+        exit_code = run_command(
+            jobs,
+            arguments,
+            run_microcosm=_relay_microcosm,
+            out=lambda text: print(text, flush=True),
+            err=lambda text: print(text, file=sys.stderr),
+        )
     finally:
         jobs.close()
     if exit_code is None:
@@ -694,44 +668,6 @@ def _add_backfill_arguments(backfill_parser: argparse.ArgumentParser) -> None:
     _add_development_collector_url(backfill_parser)
 
 
-def _add_resubmit_arguments(resubmit_parser: argparse.ArgumentParser) -> None:
-    resubmit_parser.add_argument(
-        "--python",
-        required=True,
-        metavar="PATH",
-        help="The Python interpreter of a Microcosm checkout's environment, such "
-        "as <checkout>/.venv/bin/python; nothing is installed or synced.",
-    )
-    resubmit_parser.add_argument(
-        "--event-queue-file",
-        type=Path,
-        default=None,
-        metavar="PATH",
-        help=EVENT_QUEUE_FILE_HELP,
-    )
-    resubmit_parser.add_argument(
-        "--publication-id",
-        default=None,
-        metavar="ID",
-        help="Handle only this job, also when it was recorded not_resubmitted; "
-        "by default every pending job.",
-    )
-    resubmit_parser.add_argument(
-        "--timeout",
-        type=_positive_seconds,
-        default=BACKFILL_DEFAULT_TIMEOUT_SECONDS,
-        metavar="SECONDS",
-        help="How long to wait for each job's final status (default: %(default)g).",
-    )
-    resubmit_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Run Microcosm's command and print each planned submission, "
-        "sending and recording nothing.",
-    )
-    _add_development_collector_url(resubmit_parser)
-
-
 def main(argv: list[str] | None = None) -> int:
     """Run one `microcosm-emitter` command and return its exit code.
 
@@ -792,11 +728,16 @@ def main(argv: list[str] | None = None) -> int:
     _add_backfill_arguments(backfill_parser)
     resubmit_parser = commands.add_parser(
         "resubmit-queued-graphs",
-        help="Re-submit graph uploads queued for microcosm-runs before 0.20.0 to "
-        "the collector, and record each job's outcome.",
+        help=RESUBMIT_HELP,
         description=RESUBMIT_DESCRIPTION,
     )
-    _add_resubmit_arguments(resubmit_parser)
+    add_resubmit_arguments(
+        resubmit_parser,
+        seconds=_positive_seconds,
+        default_timeout=BACKFILL_DEFAULT_TIMEOUT_SECONDS,
+        event_queue_file_help=EVENT_QUEUE_FILE_HELP,
+    )
+    _add_development_collector_url(resubmit_parser)
     if arguments[:1] == ["host"]:
         # The host parses its own options.
         from microcosm_emitter.host.__main__ import main as host_main

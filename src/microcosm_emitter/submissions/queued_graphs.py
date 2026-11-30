@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 from sqlalchemy import inspect, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from microcosm_emitter.core.collector_origin import resolve_collector_origin
 from microcosm_emitter.core.database import (
     create_spool_engine,
     create_spool_session_factory,
@@ -62,6 +63,7 @@ from microcosm_emitter_interface.commands import (
 )
 
 if TYPE_CHECKING:
+    import argparse
     import subprocess
     from collections.abc import Callable
 
@@ -660,3 +662,42 @@ class Resubmitter:
             # Delivered before the temporary directory, which holds the files
             # the plan names, is removed.
             return _delivered(job, self.deliver(planned))
+
+
+def run_command(
+    jobs: GraphJobs,
+    arguments: argparse.Namespace,
+    *,
+    run_microcosm: Callable[[list[str]], subprocess.CompletedProcess[str] | OSError],
+    out: Callable[[str], None],
+    err: Callable[[str], None],
+) -> int | None:
+    """Run `microcosm-emitter resubmit-queued-graphs` on the file's jobs.
+
+    ``arguments`` are the command's parsed options. Each job's JSON object goes
+    to ``out``, and its message, if any, to ``err``. Return the exit code, or
+    ``None`` when ``--publication-id`` names no job.
+    """
+    from microcosm_emitter.submissions.backfill import deliver_to_collector
+
+    origin = arguments.collector_origin or resolve_collector_origin()
+
+    def deliver(planned: PlannedSubmission) -> DeliveryResult:
+        return deliver_to_collector(
+            planned,
+            origin,
+            loopback_uploads=arguments.collector_origin is not None,
+            timeout=arguments.timeout,
+        )
+
+    def report(outcome: Outcome, *, recorded: bool) -> None:
+        out(json.dumps(outcome.report()))
+        if outcome.message:
+            err(outcome.message)
+        if not recorded:
+            err(f"Graph job {outcome.publication_id} was recorded by another process.")
+
+    resubmitter = Resubmitter(
+        arguments.python, run_microcosm, None if arguments.dry_run else deliver
+    )
+    return resubmitter.run(jobs, arguments.publication_id, report)
