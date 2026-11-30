@@ -150,13 +150,16 @@ BACKFILL_DESCRIPTION: Final = (
     "machine's Hugging Face login, and the command waits for the collector's "
     "final status and prints the receipt as JSON. A build the collector already "
     "has from Hugging Face gets a second Orrery document beside the first, "
-    "which becomes the current one. Exits 0 when the submission succeeded, 3 "
-    "without a usable login, 4 when the collector refuses the login, 5 when the "
-    "collector cannot be reached or gives no final status within --timeout, 10 "
-    "when the build directory gives nothing to submit, 11 when Microcosm's "
-    "command fails or writes files it never writes, and 12 when the collector "
-    "refuses, rejects or fails the submission. Running it again sends the same "
-    "submission."
+    "which becomes the current one. Exits 0 when the submission succeeded, 2 "
+    "for unusable options, 3 without a usable login, 4 when the collector "
+    "refuses the login, 5 when the collector cannot be reached, has no intake or "
+    "gives no final status within --timeout, 7 for an unexpected error, 10 when "
+    "the build directory gives nothing to submit, 11 when Microcosm's command "
+    "cannot run, fails or writes files it never writes, and 12 when the "
+    "collector refuses the submission or the request for its status, or "
+    "rejects or fails it. Running it again with the same Microcosm checkout "
+    "sends the same submission; a reconstructed schema records the checkout's "
+    "commit, so after the checkout changes it is a new submission."
 )
 #: `status` exits other than with 0 and argparse's 2 with one line for
 #: standard error: no file exists at the path it reads

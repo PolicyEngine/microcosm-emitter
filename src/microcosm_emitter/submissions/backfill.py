@@ -48,6 +48,11 @@ from microcosm_emitter.core.auth import (
     GivenCollectorTokenError,
     UnreadableLoginError,
 )
+from microcosm_emitter.core.constants import (
+    COLLECTOR_TOKEN_EXPIRES_AT_VARIABLE,
+    COLLECTOR_TOKEN_ORIGIN_VARIABLE,
+    COLLECTOR_TOKEN_VARIABLE,
+)
 from microcosm_emitter.huggingface.service.queue import sha256_file
 from microcosm_emitter.submissions.client import (
     CREDENTIAL_MISSING,
@@ -103,9 +108,24 @@ EXIT_MICROCOSM_FAILED: Final = 11
 EXIT_SUBMISSION_NOT_SUCCEEDED: Final = 12
 
 MISSING_CREDENTIAL_MESSAGE: Final = (
-    "No Hugging Face credential that can submit was found: set HF_TOKEN or "
-    "HUGGINGFACE_TOKEN, or run `hf auth login`. A collector token given in the "
-    "environment only writes telemetry; nothing was submitted."
+    "No Hugging Face credential was found: set HF_TOKEN or HUGGINGFACE_TOKEN, or "
+    "run `hf auth login`. Nothing was submitted."
+)
+#: Variable names, not secrets.
+GIVEN_TOKEN_VARIABLES_MESSAGE: Final = (
+    f"{COLLECTOR_TOKEN_VARIABLE}, {COLLECTOR_TOKEN_EXPIRES_AT_VARIABLE} and "
+    f"{COLLECTOR_TOKEN_ORIGIN_VARIABLE}"
+)
+GIVEN_TOKEN_MESSAGE: Final = (
+    f"{COLLECTOR_TOKEN_VARIABLE} is set, and while a collector token is given in "
+    "the environment the Hugging Face login is not used; that token only writes "
+    f"telemetry. Unset {GIVEN_TOKEN_VARIABLES_MESSAGE} to submit with the "
+    "login. Nothing was submitted."
+)
+UNUSABLE_GIVEN_TOKEN_MESSAGE: Final = (
+    "The collector token variables cannot be used ({reason}). Unset "
+    f"{GIVEN_TOKEN_VARIABLES_MESSAGE} to submit with the Hugging Face login. "
+    "Nothing was submitted."
 )
 UNREADABLE_LOGIN_MESSAGE: Final = (
     "The Hugging Face login saved by `hf auth login` could not be read "
@@ -113,8 +133,10 @@ UNREADABLE_LOGIN_MESSAGE: Final = (
     "was submitted."
 )
 REJECTED_CREDENTIAL_MESSAGE: Final = (
-    "The collector refused the Hugging Face credential: it lets only members of "
-    "the PolicyEngine organization submit. Nothing was submitted."
+    "The Hugging Face credential cannot be sent as a bearer token (it holds a "
+    "character such as a space or a line break), or the collector refused it: it "
+    "lets only members of the PolicyEngine organization submit. Nothing was "
+    "submitted."
 )
 
 
@@ -212,6 +234,16 @@ def microcosm_run(options: BackfillOptions) -> MicrocosmRun:
     schema = options.schema or directory / SCHEMA_NAME
     if options.schema is None and not os.path.lexists(schema):
         return _reconstruction(options)
+    evidence = options.evidence or directory / EVIDENCE_INDEX_NAME
+    for linked in (schema, evidence):
+        if linked.is_symlink():
+            # Microcosm reads the files beside each one, so a link would make
+            # it read another directory's.
+            raise BackfillRefusedError(
+                EXIT_BUILD_UNUSABLE,
+                f"{linked} is a symbolic link; name the file itself. Nothing was "
+                "submitted.",
+            )
     if options.revision is not None:
         error_message = (
             f"--revision is passed only to Microcosm's reconstruction tool, which "
@@ -224,7 +256,6 @@ def microcosm_run(options: BackfillOptions) -> MicrocosmRun:
             EXIT_BUILD_UNUSABLE,
             f"The graph schema {schema} is not a file; nothing was submitted.",
         )
-    evidence = options.evidence or directory / EVIDENCE_INDEX_NAME
     if not evidence.is_file():
         raise BackfillRefusedError(
             EXIT_BUILD_UNUSABLE,
@@ -241,15 +272,16 @@ def microcosm_run(options: BackfillOptions) -> MicrocosmRun:
             "it to compute the execution overlay; nothing was submitted. Pass "
             "--store if the build was given --graph-store.",
         )
+    # Absolute, not resolved, so Microcosm still sees and refuses a link.
     return MicrocosmRun(
         INPUTS_MODULE,
         (
             "--schema",
-            str(schema.resolve()),
+            str(schema.absolute()),
             "--evidence",
-            str(evidence.resolve()),
+            str(evidence.absolute()),
             "--store",
-            str(store.resolve()),
+            str(store.absolute()),
         ),
         reconstructs=False,
     )
@@ -265,7 +297,7 @@ def _reconstruction(options: BackfillOptions) -> MicrocosmRun:
                 "--schema as well for a build whose schema is elsewhere."
             )
             raise BackfillUsageError(error_message)
-    arguments = ["--build", str(options.directory.resolve())]
+    arguments = ["--build", str(options.directory.absolute())]
     if options.revision is not None:
         arguments += ["--revision", options.revision]
     return MicrocosmRun(RECONSTRUCTION_MODULE, tuple(arguments), reconstructs=True)
@@ -284,7 +316,7 @@ def _read_record(path: Path) -> dict[str, Any]:
             if isinstance(record, dict):
                 return record
             reason = "does not hold a JSON object"
-    except (OSError, UnicodeDecodeError, ValueError) as error:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
         reason = f"cannot be read as JSON ({type(error).__name__})"
     raise BackfillRefusedError(
         EXIT_BUILD_UNUSABLE,
@@ -397,6 +429,33 @@ def planned_submission(
     upstream files; and the reconstruction tool's report, which is not
     submitted. Raise ``BackfillRefusedError`` otherwise.
     """
+    try:
+        files = _submitted_files(output, reconstructs=reconstructs)
+    except OSError as error:
+        raise BackfillRefusedError(
+            EXIT_MICROCOSM_FAILED,
+            f"What Microcosm's command wrote in {output} cannot be read "
+            f"({type(error).__name__}); nothing was submitted.",
+        ) from None
+    return PlannedSubmission(
+        kind=ORRERY_INPUTS_KIND,
+        body={
+            "contract_version": SUBMISSION_CONTRACT_VERSION,
+            "kind": ORRERY_INPUTS_KIND,
+            "licensed_data": LICENSED_DATA,
+            "provenance": dict(provenance),
+            "files": files,
+        },
+        local_paths={file["name"]: str(output / file["name"]) for file in files},
+    )
+
+
+def _submitted_files(output: Path, *, reconstructs: bool) -> list[dict[str, Any]]:
+    """Return the file entries of what Microcosm wrote, in name order.
+
+    Raise ``OSError`` when ``output`` cannot be read, and
+    ``BackfillRefusedError`` for a file the command never writes.
+    """
     roles = {}
     for entry in sorted(output.iterdir()):
         role = _file_role(entry.name, reconstructs=reconstructs)
@@ -416,7 +475,7 @@ def planned_submission(
                 EXIT_MICROCOSM_FAILED,
                 f"Microcosm's command wrote no {name}; nothing was submitted.",
             )
-    files = [
+    return [
         {
             "name": name,
             "role": role,
@@ -425,17 +484,6 @@ def planned_submission(
         }
         for name, role in roles.items()
     ]
-    return PlannedSubmission(
-        kind=ORRERY_INPUTS_KIND,
-        body={
-            "contract_version": SUBMISSION_CONTRACT_VERSION,
-            "kind": ORRERY_INPUTS_KIND,
-            "licensed_data": LICENSED_DATA,
-            "provenance": dict(provenance),
-            "files": files,
-        },
-        local_paths={name: str(output / name) for name in roles},
-    )
 
 
 @dataclass
@@ -508,6 +556,14 @@ def _check(
     delivery.checks += 1
     if check.status == "succeeded":
         return DeliveryResult(0, receipt=check.receipt)
+    if check.status in {"rejected", "failed"} and check.receipt is None:
+        # The collector refused the status or receipt request itself.
+        return DeliveryResult(
+            EXIT_SUBMISSION_NOT_SUCCEEDED,
+            f"The collector refused the request for submission {submission_id}'s "
+            f"status ({check.error_code}), so its final status is not known. "
+            "Nothing more was sent.",
+        )
     if check.status in {"rejected", "failed"}:
         rejection = check.rejection or {}
         detail = f": {rejection['message']}" if "message" in rejection else ""
@@ -539,17 +595,20 @@ def _refused(error_code: str | None) -> DeliveryResult:
 def _timed_out(
     submission_id: str | None, last: str | None, timeout: float
 ) -> DeliveryResult:
-    """Return the result of a submission with no final status within ``timeout``."""
+    """Return the result when the next attempt would come after ``timeout``."""
     if submission_id is None:
         message = (
-            f"The collector did not take the submission within {timeout:g} "
-            f"seconds ({last}). Run the command again later."
+            f"The collector has not taken the submission ({last}), and the next "
+            f"attempt would come after the --timeout of {timeout:g} seconds. "
+            "Nothing was submitted; run the command again later."
         )
     else:
         message = (
-            f"The collector accepted submission {submission_id} but reported no "
-            f"final status within {timeout:g} seconds ({last}). Run the command "
-            "again to keep waiting: it sends the same submission."
+            f"The collector accepted submission {submission_id} but has reported "
+            f"no final status ({last}), and the next check would come after the "
+            f"--timeout of {timeout:g} seconds. Run the command again to keep "
+            "waiting: with the same Microcosm checkout it sends the same "
+            "submission."
         )
     return DeliveryResult(EXIT_COLLECTOR_UNAVAILABLE, message)
 
@@ -568,8 +627,12 @@ def deliver_to_collector(
     """
     try:
         session = CollectorSession(origin, scope=SUBMIT_SCOPE)
-    except GivenCollectorTokenError:
-        return DeliveryResult(EXIT_MISSING_CREDENTIAL, MISSING_CREDENTIAL_MESSAGE)
+    except GivenCollectorTokenError as error:
+        return DeliveryResult(
+            EXIT_MISSING_CREDENTIAL, UNUSABLE_GIVEN_TOKEN_MESSAGE.format(reason=error)
+        )
+    if session.given_token is not None:
+        return DeliveryResult(EXIT_MISSING_CREDENTIAL, GIVEN_TOKEN_MESSAGE)
     client = CollectorSubmissionClient(
         origin,
         credential=session.credential,
