@@ -56,9 +56,10 @@ class RunStatus(TypedDict):
 class Problem(Enum):
     """Why a file cannot be read as an event queue file, by its message.
 
-    Each member's value is the one line `status` prints on standard error,
-    where ``{path}`` is the file and ``{detail}`` the unknown revision or the
-    error's name, never the file's contents. So every problem has a message.
+    Each member's value is the one line `status`, or for ``NOT_WRITABLE``
+    `resubmit-queued-graphs`, prints on standard error, where ``{path}`` is
+    the file and ``{detail}`` the unknown revision or the error's name, never
+    the file's contents. So every problem has a message.
     """
 
     #: This user may not read the file, or search a directory above it.
@@ -66,11 +67,12 @@ class Problem(Enum):
         "The event queue file at {path} cannot be read: permission denied."
     )
     #: ``resubmit-queued-graphs`` records each job in the file, outside a dry
-    #: run, and this user may not write it.
+    #: run, and this user may not write it, or create the journal SQLite
+    #: writes beside it in its directory.
     NOT_WRITABLE = (
-        "The event queue file at {path} cannot be written: permission denied. "
-        "resubmit-queued-graphs records each job's outcome in it; --dry-run "
-        "only reads it."
+        "The event queue file at {path} cannot be written: permission denied "
+        "for the file or its directory. resubmit-queued-graphs records each "
+        "job's outcome in it; --dry-run only reads it."
     )
     #: Not a regular file, not a SQLite database, or a database without a
     #: migration revision.

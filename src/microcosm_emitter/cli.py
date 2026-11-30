@@ -379,7 +379,11 @@ def resubmit_queued_graphs(
     each job's message go to standard error. A missing or unusable event
     queue file exits 8 or 9, as for `status`.
     """
-    from microcosm_emitter.submissions.queued_graphs import GraphJobs, run_command
+    from microcosm_emitter.submissions.queued_graphs import (
+        GraphJobs,
+        ResubmitOptions,
+        run_command,
+    )
     from microcosm_emitter.telemetry.service.run_status import (
         MissingEventQueueFileError,
         UnusableEventQueueFileError,
@@ -398,7 +402,13 @@ def resubmit_queued_graphs(
     try:
         exit_code = run_command(
             jobs,
-            arguments,
+            ResubmitOptions(
+                python=arguments.python,
+                publication_id=arguments.publication_id,
+                dry_run=arguments.dry_run,
+                timeout=arguments.timeout,
+                collector_origin=arguments.collector_origin,
+            ),
             run_microcosm=_relay_microcosm,
             out=lambda text: print(text, flush=True),
             err=lambda text: print(text, file=sys.stderr),

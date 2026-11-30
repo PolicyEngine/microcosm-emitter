@@ -64,7 +64,6 @@ from microcosm_emitter_interface.commands import (
 )
 
 if TYPE_CHECKING:
-    import argparse
     import subprocess
     from collections.abc import Callable
 
@@ -193,6 +192,23 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class ResubmitOptions:
+    """The options of `microcosm-emitter resubmit-queued-graphs`.
+
+    ``python`` is Microcosm's interpreter, ``publication_id`` the one job to
+    handle (``None`` for every pending job), ``timeout`` each job's wait in
+    seconds, and ``collector_origin`` a loopback development collector, or
+    ``None`` for the collector that `microcosm-emitter version` prints.
+    """
+
+    python: str
+    publication_id: str | None
+    dry_run: bool
+    timeout: float
+    collector_origin: str | None
+
+
+@dataclass(frozen=True)
 class Resubmission:
     """What re-submitting one job needs: Microcosm's command and the provenance."""
 
@@ -233,7 +249,11 @@ class GraphJobs:
         )
 
         require_readable_file(path)
-        if writable and not os.access(path, os.W_OK):
+        # SQLite writes a journal beside the file for each change, so the
+        # directory must be writable too; checked before any job is tried.
+        if writable and not (
+            os.access(path, os.W_OK) and os.access(path.parent, os.W_OK | os.X_OK)
+        ):
             raise UnusableEventQueueFileError(Problem.NOT_WRITABLE)
         engine = (
             create_spool_engine(path) if writable else create_read_only_engine(path)
@@ -685,7 +705,7 @@ class Resubmitter:
 
 def run_command(
     jobs: GraphJobs,
-    arguments: argparse.Namespace,
+    options: ResubmitOptions,
     *,
     run_microcosm: Callable[[list[str]], subprocess.CompletedProcess[str] | OSError],
     out: Callable[[str], None],
@@ -693,7 +713,7 @@ def run_command(
 ) -> int | None:
     """Run `microcosm-emitter resubmit-queued-graphs` on the file's jobs.
 
-    ``arguments`` are the command's parsed options. Each job's JSON object goes
+    ``options`` are the command's options. Each job's JSON object goes
     to ``out``, and its message, if any, to ``err``. Unless it is a dry run,
     the login is checked before Microcosm's command runs for any job, as for
     backfill-orrery. Return the exit code, or ``None`` when
@@ -704,11 +724,11 @@ def run_command(
         login_problem,
     )
 
-    selected = jobs.select(arguments.publication_id)
-    if arguments.publication_id is not None and not selected:
+    selected = jobs.select(options.publication_id)
+    if options.publication_id is not None and not selected:
         return None
-    origin = arguments.collector_origin or resolve_collector_origin()
-    if not arguments.dry_run and any(job.status != RESUBMITTED for job in selected):
+    origin = options.collector_origin or resolve_collector_origin()
+    if not options.dry_run and any(job.status != RESUBMITTED for job in selected):
         problem = login_problem(origin)
         if problem is not None:
             err(problem.message or "")
@@ -718,8 +738,8 @@ def run_command(
         return deliver_to_collector(
             planned,
             origin,
-            loopback_uploads=arguments.collector_origin is not None,
-            timeout=arguments.timeout,
+            loopback_uploads=options.collector_origin is not None,
+            timeout=options.timeout,
         )
 
     def report(outcome: Outcome, *, recorded: bool) -> None:
@@ -730,6 +750,6 @@ def run_command(
             err(f"Graph job {outcome.publication_id} was recorded by another process.")
 
     resubmitter = Resubmitter(
-        arguments.python, run_microcosm, None if arguments.dry_run else deliver
+        options.python, run_microcosm, None if options.dry_run else deliver
     )
     return resubmitter.run(jobs, selected, report)
