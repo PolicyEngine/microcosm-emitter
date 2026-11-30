@@ -8,11 +8,11 @@ Every rule that governs `microcosm-emitter` is listed here with how it is enforc
 
 | Tier | enforced | ratcheted | advisory | doc-only | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| mechanical | 50 | 1 | 0 | 7 | 58 |
+| mechanical | 51 | 1 | 0 | 7 | 59 |
 | metric | 1 | 0 | 0 | 0 | 1 |
 | judgment | 0 | 0 | 0 | 0 | 0 |
 
-**Blocking:** 52 of 59 rules.
+**Blocking:** 53 of 60 rules.
 
 ## Gaps
 
@@ -242,6 +242,7 @@ flowchart LR
 
 | Rule | Statement | Tier | Status | Blocking | Enforced by | CI | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| `emitter.quality.backfill-runs-microcosm-ruff-exemption` | microcosm_emitter.cli, which runs as a command-line program, may start another program (S603), for `microcosm-emitter backfill-orrery`, which runs Microcosm's command with the Python interpreter its --python option names and never uses a shell; apart from this and printing its output (T201, rule emitter.quality.program-ruff-exemptions), every Ruff rule applies to it. | mechanical | enforced | yes | ruff per-file ignore of S603 for `src/microcosm_emitter/cli.py` | `ci.yml:quality` | — |
 | `emitter.quality.command-line-scripts-ruff-exemptions` | Command-line scripts under scripts/ may print their output (T201), run other programs (S603, S607) and use today's date (DTZ011); every other Ruff rule applies to them. | mechanical | enforced | yes | ruff per-file ignore of DTZ011, S603, S607, T201 for `scripts/**` | `ci.yml:quality` | — |
 | `emitter.quality.inline-suppressions-only-shrink` | The total number of inline suppressions may not grow. Every suppression directive Ruff applies in a tracked Python file (a # noqa; Ruff's ruff: ignore, disable and file-ignore forms; a file-level ruff: noqa or flake8: noqa on its own line; and the isort directives that switch off import sorting) is listed in rules/baselines/noqa-comments.txt, one entry per directive as `<path>: <codes>`, and the total may not grow against the base branch: a pull request may add a suppression only by removing another. The check counts directives only, so it does not stop a swap at the same total, a rename, or a code added to an existing comment. | mechanical | ratcheted | yes | quality guard `noqa-comments` | `pr.yaml:rules` | yes |
 | `emitter.quality.installed-checks-ruff-exemptions` | The installed-artifact checks (tools/check-installed.py, tools/installed-smoke.py and tools/installed-interface-smoke.py) assert, as tests do (S101), and import inside each check to test what that import loads (PLC0415). | mechanical | enforced | yes | ruff per-file ignore of PLC0415, S101 for `tools/{check-installed,installed-smoke,installed-interface-smoke}.py` | `ci.yml:quality` | — |
@@ -260,9 +261,11 @@ flowchart LR
 
 ```mermaid
 flowchart LR
+  r_emitter_quality_backfill_runs_microcosm_ruff_exemption("emitter.quality.backfill-runs-microcosm-ruff-exemption (enforced)")
+  e_ruff_per_file_ignore_of_S603_for_src_microcosm_emitter_cli_py["ruff per-file ignore of S603 for src/microcosm_emitter/cli.py"]
+  j_CI_ci_yml_quality["CI ci.yml:quality"]
   r_emitter_quality_command_line_scripts_ruff_exemptions("emitter.quality.command-line-scripts-ruff-exemptions (enforced)")
   e_ruff_per_file_ignore_of_DTZ011__S603__S607__T201_for_scripts___["ruff per-file ignore of DTZ011, S603, S607, T201 for scripts/**"]
-  j_CI_ci_yml_quality["CI ci.yml:quality"]
   r_emitter_quality_inline_suppressions_only_shrink("emitter.quality.inline-suppressions-only-shrink (ratcheted)")
   e_quality_guard_noqa_comments["quality guard noqa-comments"]
   j_CI_pr_yaml_rules["CI pr.yaml:rules"]
@@ -293,6 +296,8 @@ flowchart LR
   e_ruff_per_file_ignore_of_N999__S603__T201_for_tools___["ruff per-file ignore of N999, S603, T201 for tools/**"]
   r_emitter_quality_unittest_ruff_exemptions("emitter.quality.unittest-ruff-exemptions (enforced)")
   e_ruff_per_file_ignore_of_PT_for_scripts_rules_tests___["ruff per-file ignore of PT for scripts/rules/tests/**"]
+  r_emitter_quality_backfill_runs_microcosm_ruff_exemption --> e_ruff_per_file_ignore_of_S603_for_src_microcosm_emitter_cli_py
+  e_ruff_per_file_ignore_of_S603_for_src_microcosm_emitter_cli_py --> j_CI_ci_yml_quality
   r_emitter_quality_command_line_scripts_ruff_exemptions --> e_ruff_per_file_ignore_of_DTZ011__S603__S607__T201_for_scripts___
   e_ruff_per_file_ignore_of_DTZ011__S603__S607__T201_for_scripts___ --> j_CI_ci_yml_quality
   r_emitter_quality_inline_suppressions_only_shrink --> e_quality_guard_noqa_comments

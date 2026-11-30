@@ -742,6 +742,25 @@ job = "quality"
 invocation = "tools/check-quality.sh"
 
 [[rule]]
+id = "emitter.quality.backfill-runs-microcosm-ruff-exemption"
+category = "quality"
+statement = "microcosm_emitter.cli, which runs as a command-line program, may start another program (S603), for `microcosm-emitter backfill-orrery`, which runs Microcosm's command with the Python interpreter its --python option names and never uses a shell; apart from this and printing its output (T201, rule emitter.quality.program-ruff-exemptions), every Ruff rule applies to it."
+rationale = "docs/engineering/skills/rules-registry.md#file-level-exceptions"
+scope = ["src/microcosm_emitter/cli.py"]
+tier = "mechanical"
+status = "enforced"
+autofix = false
+[rule.enforcer]
+kind = "ruff"
+mode = "per-file-ignore"
+pattern = "src/microcosm_emitter/cli.py"
+codes = ["S603"]
+[[rule.ci]]
+workflow = ".github/workflows/ci.yml"
+job = "quality"
+invocation = "tools/check-quality.sh"
+
+[[rule]]
 id = "emitter.quality.runtime-evaluated-models-resolve"
 category = "quality"
 statement = "Every SQLAlchemy model in microcosm_emitter is one Ruff treats as runtime-evaluated (a base resolves, through the import in its own module, to a name in runtime-evaluated-base-classes, or is a same-module class that does), and every mapper configures once the package is imported, as in the simulation API and the Public API."

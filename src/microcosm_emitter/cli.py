@@ -14,14 +14,27 @@ with its upload state, the reason and how many of its events the file still
 holds, as JSON. It opens the file read-only, so it delivers, prunes and
 changes nothing. It is meant for Microcosm's Modal runner to run in the
 container after a build.
+
+`microcosm-emitter backfill-orrery <dir>` runs on the machine that holds a UK
+build's output, for a build that handed the collector no Orrery inputs: it
+runs Microcosm's command for the build with the interpreter `--python`
+names, submits what that command wrote to the collector with no Hugging
+Face location, and waits for the collector's final status
+(`microcosm_emitter.submissions.backfill`).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -44,7 +57,11 @@ from microcosm_emitter_interface.commands import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from microcosm_emitter.core.auth import ExchangeFailureResult
+    from microcosm_emitter.submissions.backfill import MicrocosmRun
+    from microcosm_emitter.submissions.planning import PlannedSubmission
 
 DISTRIBUTION_NAME = "microcosm-emitter"
 
@@ -111,6 +128,42 @@ TELEMETRY_TOKEN_UNEXPECTED_FAILURE: Final = (
     "No telemetry token was obtained: an unexpected {error_type} occurred. Its "  # noqa: S105
     "details are not printed, because they can contain the credential."
 )
+#: The same for `backfill-orrery`, whose errors can quote the credential too.
+BACKFILL_UNEXPECTED_FAILURE: Final = (
+    "The build's Orrery inputs were not submitted: an unexpected {error_type} "
+    "occurred. Its details are not printed, because they can contain the "
+    "credential."
+)
+#: How long `backfill-orrery` waits for the collector's final status by default.
+BACKFILL_DEFAULT_TIMEOUT_SECONDS: Final = 3600.0
+BACKFILL_DESCRIPTION: Final = (
+    "Submit the Orrery inputs of one UK build whose output exists only on this "
+    "machine, such as one staged only locally, one interrupted, or one made "
+    "before microcosm#1144. Runs Microcosm's command for the build directory "
+    "with the interpreter --python names: python -m "
+    "microcosm.build.uk_runtime.orrery_inputs for a build that recorded "
+    "graph.schema.json and execution.evidence.json, with its content store "
+    "<dir>/.graph-store, or python -m "
+    "microcosm.build.uk_runtime.orrery_reconstruction for a build with no "
+    "schema. A schema with no recorded execution is refused. The files "
+    "Microcosm wrote go to the collector as one orrery-inputs submission with "
+    "no Hugging Face location, country UK and licensed_data true, using this "
+    "machine's Hugging Face login, and the command waits for the collector's "
+    "final status and prints the receipt as JSON. A build the collector already "
+    "has from Hugging Face gets a second Orrery document beside the first, "
+    "which becomes the current one. Exits 0 when the submission succeeded, 2 "
+    "for unusable options, 3 without a usable login or while a telemetry-only "
+    "collector token is given in the environment, 4 when the login cannot be "
+    "sent or the collector refuses it, 5 when the collector cannot be reached, "
+    "has no intake or "
+    "gives no final status within --timeout, 7 for an unexpected error, 10 when "
+    "the build directory gives nothing to submit, 11 when Microcosm's command "
+    "cannot run, fails or writes files it never writes, and 12 when the "
+    "collector refuses the submission or the request for its status, or "
+    "rejects or fails it. Running it again with the same Microcosm checkout "
+    "sends the same submission; a reconstructed schema records the checkout's "
+    "commit, so after the checkout changes it is a new submission."
+)
 #: `status` exits other than with 0 and argparse's 2 with one line for
 #: standard error: no file exists at the path it reads
 #: (EXIT_NO_EVENT_QUEUE_FILE, 8), or the file cannot be read as an event
@@ -147,6 +200,33 @@ def _positive_integer(value: str) -> int:
         error_message = "must be a positive whole number"
         raise argparse.ArgumentTypeError(error_message)
     return number
+
+
+def _positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        error_message = "must be a positive number of seconds"
+        raise argparse.ArgumentTypeError(error_message)
+    return seconds
+
+
+def _checked_identifier(kind: str) -> Callable[[str], str]:
+    """Return an argparse type that checks a run ID, or a build ID or release."""
+
+    def parse(value: str) -> str:
+        # Imported when the command runs, as the module it checks with is.
+        from microcosm_emitter.submissions.backfill import (
+            build_identifier,
+            run_identifier,
+        )
+
+        check = run_identifier if kind == "run" else build_identifier
+        try:
+            return check(value)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from None
+
+    return parse
 
 
 def _collector_origin(development_collector_url: str | None) -> str:
@@ -258,13 +338,269 @@ def status(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _run_microcosm(command: list[str]) -> subprocess.CompletedProcess[str] | OSError:
+    """Run Microcosm's command to its exit, never through a shell.
+
+    The interpreter is the one `--python` names, and this module chooses every
+    other argument. Returns the error when the interpreter cannot be run.
+    """
+    try:
+        return subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+    except OSError as error:
+        return error
+
+
+@contextmanager
+def _inputs_directory(keep_inputs: Path | None) -> Iterator[Path]:
+    """Yield the new directory Microcosm writes into.
+
+    With `--keep-inputs` it is that path, kept; otherwise it is inside a
+    temporary directory removed at exit.
+    """
+    if keep_inputs is not None:
+        yield keep_inputs.resolve()
+        return
+    temporary = Path(tempfile.mkdtemp(prefix="microcosm-backfill-orrery-")).resolve()
+    try:
+        yield temporary / "inputs"
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def _microcosm_inputs(
+    command: list[str], output: Path, provenance: dict, *, reconstructs: bool
+) -> PlannedSubmission | int:
+    """Run Microcosm's command into ``output`` and plan what it wrote.
+
+    Relays Microcosm's output to standard error, and returns the exit code,
+    after one line on standard error, when the command fails or writes
+    something it never writes.
+    """
+    from microcosm_emitter.submissions.backfill import (
+        EXIT_MICROCOSM_FAILED,
+        BackfillRefusedError,
+        planned_submission,
+    )
+
+    completed = _run_microcosm(command)
+    if isinstance(completed, OSError):
+        print(
+            f"Microcosm's interpreter {command[0]} could not be run "
+            f"({type(completed).__name__}); nothing was submitted.",
+            file=sys.stderr,
+        )
+        return EXIT_MICROCOSM_FAILED
+    for relayed in (completed.stdout, completed.stderr):
+        if relayed:
+            print(relayed.rstrip("\n"), file=sys.stderr)
+    if completed.returncode != 0:
+        print(
+            f"Microcosm's command exited with status {completed.returncode}; "
+            "nothing was submitted.",
+            file=sys.stderr,
+        )
+        return EXIT_MICROCOSM_FAILED
+    try:
+        return planned_submission(output, provenance, reconstructs=reconstructs)
+    except BackfillRefusedError as error:
+        print(error.message, file=sys.stderr)
+        return error.exit_code
+
+
+def _checked_backfill(
+    arguments: argparse.Namespace, parser: argparse.ArgumentParser
+) -> tuple[MicrocosmRun, dict, str | None] | int:
+    """Check everything that can be checked before Microcosm's command runs.
+
+    Returns Microcosm's run, the provenance and the collector origin (``None``
+    for a dry run), or the exit code after one line on standard error; a
+    usage error exits through ``parser``.
+    """
+    from microcosm_emitter.submissions.backfill import (
+        BackfillOptions,
+        BackfillRefusedError,
+        BackfillUsageError,
+        collector_provenance,
+        inside_directory,
+        login_problem,
+        microcosm_run,
+    )
+
+    keep_inputs = arguments.keep_inputs
+    if keep_inputs is not None:
+        if os.path.lexists(keep_inputs):
+            parser.error(f"argument --keep-inputs: {keep_inputs} already exists")
+        if inside_directory(keep_inputs, arguments.directory):
+            parser.error(
+                f"argument --keep-inputs: {keep_inputs} is inside the build "
+                f"directory {arguments.directory}, which is only read"
+            )
+    options = BackfillOptions(
+        directory=arguments.directory,
+        schema=arguments.schema,
+        evidence=arguments.evidence,
+        store=arguments.store,
+        revision=arguments.revision,
+        build_id=arguments.build_id,
+        run_id=arguments.run_id,
+        release=arguments.release,
+    )
+    try:
+        run = microcosm_run(options)
+        provenance = collector_provenance(options)
+    except BackfillUsageError as error:
+        parser.error(str(error))
+    except BackfillRefusedError as error:
+        print(error.message, file=sys.stderr)
+        return error.exit_code
+    if arguments.dry_run:
+        return run, provenance, None
+    origin = arguments.collector_origin or _collector_origin(None)
+    problem = login_problem(origin)
+    if problem is not None:
+        print(problem.message, file=sys.stderr)
+        return problem.exit_code
+    return run, provenance, origin
+
+
+def backfill_orrery(
+    arguments: argparse.Namespace, parser: argparse.ArgumentParser
+) -> int:
+    """Run Microcosm's command for one build and submit what it wrote.
+
+    Prints the receipt, or with `--dry-run` the planned submission, as JSON on
+    standard output; Microcosm's own output and any failure go to standard
+    error.
+    """
+    from microcosm_emitter.submissions.backfill import deliver_to_collector
+
+    checked = _checked_backfill(arguments, parser)
+    if isinstance(checked, int):
+        return checked
+    run, provenance, origin = checked
+    with _inputs_directory(arguments.keep_inputs) as output:
+        planned = _microcosm_inputs(
+            run.command(arguments.python, output),
+            output,
+            provenance,
+            reconstructs=run.reconstructs,
+        )
+        if isinstance(planned, int):
+            return planned
+        if origin is None:
+            print(json.dumps(planned.body))
+            return 0
+        result = deliver_to_collector(
+            planned,
+            origin,
+            loopback_uploads=arguments.collector_origin is not None,
+            timeout=arguments.timeout,
+        )
+    if result.receipt is not None:
+        print(json.dumps(result.receipt))
+    if result.message is not None:
+        print(result.message, file=sys.stderr)
+    return result.exit_code
+
+
+def _add_backfill_arguments(backfill_parser: argparse.ArgumentParser) -> None:
+    backfill_parser.add_argument(
+        "directory",
+        type=Path,
+        metavar="DIR",
+        help="The build's output directory, which is only read.",
+    )
+    backfill_parser.add_argument(
+        "--python",
+        required=True,
+        metavar="PATH",
+        help="The Python interpreter of a Microcosm checkout's environment, such "
+        "as <checkout>/.venv/bin/python; nothing is installed or synced.",
+    )
+    for option, what in (
+        ("--schema", "graph.schema.json, instead of DIR/graph.schema.json"),
+        (
+            "--evidence",
+            "execution evidence index, instead of DIR/execution.evidence.json",
+        ),
+        ("--store", "content store, instead of DIR/.graph-store"),
+    ):
+        backfill_parser.add_argument(
+            option,
+            type=Path,
+            default=None,
+            metavar="PATH",
+            help=f"The build's {what}, for an interrupted build, a spine "
+            "checkpoint or a build given --graph-store.",
+        )
+    backfill_parser.add_argument(
+        "--revision",
+        default=None,
+        help="The full git commit a build with no schema ran from, passed to "
+        "Microcosm's reconstruction tool.",
+    )
+    backfill_parser.add_argument(
+        "--build-id",
+        type=_checked_identifier("build"),
+        default=None,
+        help="The build's attempt ID, when neither DIR/build.json nor "
+        "DIR/rowwise_candidate_manifest.json names one; it must match one they "
+        "name. Required with --schema or --evidence, when those records are not "
+        "read: an interrupted attempt's request.json records it.",
+    )
+    backfill_parser.add_argument(
+        "--run-id",
+        type=_checked_identifier("run"),
+        default=None,
+        help="The telemetry run the collector lists the document with; by "
+        "default the build ID.",
+    )
+    backfill_parser.add_argument(
+        "--release",
+        type=_checked_identifier("build"),
+        default=None,
+        help="The candidate release the build was made for; by default none.",
+    )
+    backfill_parser.add_argument(
+        "--timeout",
+        type=_positive_seconds,
+        default=BACKFILL_DEFAULT_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="How long to wait for the collector's final status (default: "
+        "%(default)g).",
+    )
+    backfill_parser.add_argument(
+        "--keep-inputs",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="A new directory outside DIR for what Microcosm writes, kept after "
+        "the command; by default a temporary directory removed at exit.",
+    )
+    backfill_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run Microcosm's command and print the planned submission as JSON, "
+        "sending nothing.",
+    )
+    _add_development_collector_url(backfill_parser)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one `microcosm-emitter` command and return its exit code.
 
     ``argv`` defaults to ``sys.argv[1:]``. ``host`` hands the remaining arguments
     to the host's own parser; ``version`` prints ``version_report()`` as JSON;
-    an unexpected error in ``telemetry-token`` exits 7, naming only the
-    error's type; and ``status`` prints the event queue file's runs as JSON.
+    an unexpected error in ``telemetry-token`` or ``backfill-orrery`` exits 7,
+    naming only the error's type; and ``status`` prints the event queue file's
+    runs as JSON.
     """
     arguments = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(prog="microcosm-emitter", description=__doc__)
@@ -312,24 +648,33 @@ def main(argv: list[str] | None = None) -> int:
         "XDG_CACHE_HOME is unset or blank. That is a build's file only when the "
         "build passed its emitter no path and ran with the same environment.",
     )
+    backfill_parser = commands.add_parser(
+        "backfill-orrery",
+        help="Submit the Orrery inputs of a UK build whose output exists only "
+        "on this machine, and wait for the collector's final status.",
+        description=BACKFILL_DESCRIPTION,
+    )
+    _add_backfill_arguments(backfill_parser)
     if arguments[:1] == ["host"]:
         # The host parses its own options.
         from microcosm_emitter.host.__main__ import main as host_main
 
         return host_main(arguments[1:], description=describe())
     parsed = parser.parse_args(arguments)
-    if parsed.command == "telemetry-token":
+    if parsed.command in {"telemetry-token", "backfill-orrery"}:
         try:
+            if parsed.command == "backfill-orrery":
+                return backfill_orrery(parsed, backfill_parser)
             return telemetry_token(parsed)
         # Any other failure exits 7 and names only the exception's type, since
         # its text can contain the credential.
         except Exception as error:  # noqa: BLE001
-            print(
-                TELEMETRY_TOKEN_UNEXPECTED_FAILURE.format(
-                    error_type=type(error).__name__
-                ),
-                file=sys.stderr,
+            message = (
+                BACKFILL_UNEXPECTED_FAILURE
+                if parsed.command == "backfill-orrery"
+                else TELEMETRY_TOKEN_UNEXPECTED_FAILURE
             )
+            print(message.format(error_type=type(error).__name__), file=sys.stderr)
             return EXIT_UNEXPECTED_FAILURE
     if parsed.command == "status":
         return status(parsed)
