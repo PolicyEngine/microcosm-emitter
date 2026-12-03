@@ -269,6 +269,67 @@ def test_hub_failures_leave_the_report_pending_for_a_retry(
     assert apply(hub, request).status == "published"
 
 
+def test_a_written_report_is_reported_after_its_build_is_withdrawn(hub, tmp_path):
+    publish(hub, tmp_path, BUILD, make_current=False)
+    publish(hub, tmp_path, OTHER_BUILD)
+    first = apply(hub, drift_report(tmp_path))
+    assert first.status == "published"
+    # A retry whose earlier commit landed finds its folder, even once the
+    # build has been withdrawn since.
+    withdrawal = WithdrawBuild(
+        repository=PRIVATE_REPOSITORY, release=NATIONAL, build=BUILD
+    )
+    assert apply(hub, withdrawal).status == "published"
+    again = apply(hub, drift_report(tmp_path / "again"))
+    assert (again.status, again.commit) == ("published", first.commit)
+
+
+def test_a_written_report_waits_until_the_hub_names_the_commit_that_added_it(
+    hub, tmp_path, monkeypatch
+):
+    publish(hub, tmp_path, BUILD)
+    first = apply(hub, drift_report(tmp_path))
+    publish(hub, tmp_path, OTHER_BUILD, make_current=False)
+    with monkeypatch.context() as patched:
+        patched.setattr(hub, "get_paths_info", lambda *_, **__: [])
+        unknown = apply(hub, drift_report(tmp_path / "again"))
+    assert (unknown.status, unknown.error_code, unknown.commit, unknown.retry) == (
+        "pending",
+        "REPOSITORY_UNAVAILABLE",
+        None,
+        True,
+    )
+    again = apply(hub, drift_report(tmp_path / "again"))
+    assert (again.status, again.commit) == ("published", first.commit)
+
+
+@pytest.mark.parametrize(
+    ("failure", "written_first", "error_code"),
+    [
+        (("repo_info", AttributeError("sha")), False, "REPOSITORY_UNAVAILABLE"),
+        (("get_paths_info", KeyError("path")), True, "REPOSITORY_UNAVAILABLE"),
+        (("create_commit", KeyError("oid")), False, "UPLOAD_FAILED"),
+    ],
+    ids=["head", "existing-folder", "commit"],
+)
+def test_unexpected_hub_answers_leave_the_report_pending(
+    hub, tmp_path, failure, written_first, error_code
+):
+    publish(hub, tmp_path, BUILD)
+    if written_first:
+        assert apply(hub, drift_report(tmp_path / "first")).status == "published"
+    method, error = failure
+    hub.fail_next(method, error)
+    request = drift_report(tmp_path)
+    outcome = apply(hub, request)
+    assert (outcome.status, outcome.error_code, outcome.retry) == (
+        "pending",
+        error_code,
+        True,
+    )
+    assert apply(hub, request).status == "published"
+
+
 def test_a_file_changed_after_the_hand_over_is_refused(hub, tmp_path):
     publish(hub, tmp_path, BUILD)
     request = drift_report(tmp_path)

@@ -170,6 +170,11 @@ def test_drift_paths_inside_the_releases_folder_or_outside_the_report_are_refuse
     ]
 
 
+def test_a_report_folder_outside_the_drift_folder_is_refused():
+    violations = drift_path_violations(["reports/x/targets.json"], folder="reports/x")
+    assert [violation.code for violation in violations] == ["OUTSIDE_DRIFT_FOLDER"]
+
+
 def test_a_manifest_must_name_the_report(tmp_path):
     request = report(tmp_path)
     assert (
