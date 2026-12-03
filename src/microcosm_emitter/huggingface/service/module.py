@@ -29,6 +29,7 @@ from microcosm_emitter.huggingface.service.delivery import (
     DATASET_BUNDLE,
     HuggingFaceDelivery,
 )
+from microcosm_emitter.huggingface.service.drift import hand_over_drift_report
 from microcosm_emitter.huggingface.service.hub import (
     DatasetRepository,
     hugging_face_api,
@@ -322,6 +323,7 @@ class HuggingFaceModule:
             "publish_release": release_change,
             "promote_build": release_change,
             "withdraw_build": release_change,
+            "write_drift_report": ("receipt", self._write_drift_report),
         }
 
     def _run_files_receipt(self, message: JsonObject) -> dict[str, Any]:
@@ -484,6 +486,11 @@ class HuggingFaceModule:
                 ),
             )
         return receipt
+
+    def _write_drift_report(self, message: JsonObject) -> dict[str, Any]:
+        if self.queue is None:
+            raise AssertionError
+        return hand_over_drift_report(self.queue, message, now=self.clock())
 
     def _handover_receipt(self, message: JsonObject) -> dict[str, Any] | None:
         if self.queue is None:

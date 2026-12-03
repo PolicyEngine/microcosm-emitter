@@ -353,6 +353,46 @@ def test_a_pending_bundle_receipt_without_an_identifier_is_returned_not_raised(
 
 
 @pytest.mark.parametrize("running", [True, False], ids=["running", "no-emitter"])
+def test_unconvertible_drift_report_arguments_report_failure(running):
+    import hashlib
+
+    from microcosm_emitter_interface.drift import DriftFile, WriteDriftReport
+
+    client, transport = hugging_face_client() if running else (EmitterClient(), None)
+    request = WriteDriftReport(
+        repository="policyengine/fixture-private",
+        release="fixture-release",
+        build="fixture-build",
+        model="policyengine-uk",
+        model_version="2.50.0",
+        files=(
+            DriftFile(
+                name="drift_manifest.json",
+                role="drift_manifest",
+                local_path=UnresolvablePath(),
+                sha256=hashlib.sha256(b"").hexdigest(),
+                bytes=0,
+            ),
+        ),
+    )
+    receipt = client.write_drift_report(request, wait_seconds=0)
+    assert (
+        receipt.get("status"),
+        receipt.get("handover_id"),
+        receipt.get("model_version"),
+        receipt.get("folder"),
+    ) == (
+        "unavailable",
+        "",
+        "2.50.0",
+        "drift/fixture-release/fixture-build/policyengine-uk_2.50.0",
+    )
+    if running:
+        assert transport.requests == []
+        assert client.last_failure.reason == "invalid_arguments"
+
+
+@pytest.mark.parametrize("running", [True, False], ids=["running", "no-emitter"])
 def test_unconvertible_release_arguments_report_failure(running):
     import hashlib
 

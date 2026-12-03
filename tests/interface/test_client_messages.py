@@ -9,6 +9,7 @@ import pytest
 
 from microcosm_emitter_interface.bundles import BundleFile, StageDatasetBundle
 from microcosm_emitter_interface.client import EmitterClient
+from microcosm_emitter_interface.drift import DriftFile, WriteDriftReport
 from microcosm_emitter_interface.launcher import EmitterProcess
 from microcosm_emitter_interface.orrery import OrrerySettings
 from microcosm_emitter_interface.protocol_fixtures import (
@@ -63,6 +64,30 @@ def fixture_publication(
         **described,
         files=tuple(
             ReleaseFile(
+                name=entry["name"],
+                role=entry["role"],
+                local_path=Path(entry["local_path"]),
+                sha256=entry["sha256"],
+                bytes=entry["bytes"],
+            )
+            for entry in recorded["files"]
+        ),
+    )
+
+
+def fixture_drift_report(directory: Path) -> WriteDriftReport:
+    """Return the drift report recorded in huggingface-write-drift-report.json."""
+    fixture = fixtures_by_name()["huggingface-write-drift-report"]
+    recorded = materialize(fixture, directory=directory, spool_path=Path("unused"))
+    return WriteDriftReport(
+        repository=FIXTURE_PRIVATE_REPOSITORY,
+        release="fixture-release",
+        build="fixture-build",
+        model="policyengine-uk",
+        model_version="2.50.0",
+        request_id="fixture-request",
+        files=tuple(
+            DriftFile(
                 name=entry["name"],
                 role=entry["role"],
                 local_path=Path(entry["local_path"]),
@@ -365,6 +390,9 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
     ),
     "huggingface-withdraw-build-with-collector": lambda client, directory: (
         client.withdraw_build(described_record_change(WithdrawBuild), wait_seconds=0)
+    ),
+    "huggingface-write-drift-report": lambda client, directory: (
+        client.write_drift_report(fixture_drift_report(directory), wait_seconds=0)
     ),
     "huggingface-read-back-run-files": lambda client, directory: (
         client.read_back_run_files(

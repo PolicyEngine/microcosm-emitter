@@ -25,6 +25,10 @@ from microcosm_emitter_interface.bundles import (
     unavailable_bundle_receipt,
     unavailable_write_access,
 )
+from microcosm_emitter_interface.drift import (
+    WriteDriftReport,
+    unavailable_drift_receipt,
+)
 from microcosm_emitter_interface.identifiers import repository_identifier
 from microcosm_emitter_interface.launcher import (
     EmitterProcess,
@@ -649,6 +653,13 @@ class EmitterClient:
         ``collector_submission_receipt`` with the receipt's ``handover_id``.
         """
         return self._release_change(request, wait_seconds)
+
+    def write_drift_report(
+        self, request: WriteDriftReport, *, wait_seconds: float = 60.0
+    ) -> dict[str, Any]:
+        """Stand-in: sends nothing."""
+        del wait_seconds
+        return unavailable_drift_receipt(request)
 
     def release_receipt(self, handover_id: str) -> ReleaseReceipt | None:
         """Return a release change's latest receipt, or None without an answer."""
