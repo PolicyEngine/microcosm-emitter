@@ -365,6 +365,21 @@ def test_a_written_report_is_reported_when_releases_json_is_unreadable(hub, tmp_
     assert (again.status, again.commit) == ("published", first.commit)
 
 
+def test_a_landed_report_is_published_after_its_uncopied_files_change(hub, tmp_path):
+    publish(hub, tmp_path, BUILD)
+    request = drift_report(tmp_path)
+    first = apply(hub, request)
+    # Its commit landed though the answer was lost; then the caller rewrote
+    # one file and deleted another, which were not copied at hand-over.
+    totals = next(item for item in request.files if item.name == "headline_totals.json")
+    totals.local_path.write_bytes(b"X" * totals.bytes)
+    rewritten = apply(hub, request)
+    assert (rewritten.status, rewritten.commit) == ("published", first.commit)
+    totals.local_path.unlink()
+    deleted = apply(hub, request)
+    assert (deleted.status, deleted.commit) == ("published", first.commit)
+
+
 def test_a_file_changed_after_the_hand_over_is_refused(hub, tmp_path):
     publish(hub, tmp_path, BUILD)
     request = drift_report(tmp_path)
