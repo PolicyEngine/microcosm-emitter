@@ -5,9 +5,9 @@ answers with its receipt. Commits happen on worker threads:
 
 - staging run-file commits, and the commit at shutdown, on the host's worker
   thread (``tick`` and ``close``);
-- dataset bundle uploads and release changes, which can take minutes, each
-  on the module's own ``DeliveryWorker``, so they never delay those (see
-  ``workers``).
+- dataset bundle uploads, and release changes with drift reports, which can
+  take minutes, each on the module's own ``DeliveryWorker``, so they never
+  delay those (see ``workers``).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from microcosm_emitter.huggingface.service.delivery import (
     DATASET_BUNDLE,
     HuggingFaceDelivery,
 )
+from microcosm_emitter.huggingface.service.drift import hand_over_drift_report
 from microcosm_emitter.huggingface.service.hub import (
     DatasetRepository,
     hugging_face_api,
@@ -64,6 +65,7 @@ from microcosm_emitter.submissions.planning import (
     submitted_file_names,
     wants_collector_submission,
 )
+from microcosm_emitter_interface.drift import DRIFT_REPORT
 from microcosm_emitter_interface.identifiers import repository_identifier
 from microcosm_emitter_interface.publication import RELEASE_CHANGE, PublishRelease
 
@@ -233,11 +235,14 @@ class HuggingFaceModule:
                 on_error=self._worker_error,
             ),
             # A publication uploads release files too; it never waits for a
-            # bundle upload to another repository, nor holds one up.
+            # bundle upload to another repository, nor holds one up. Drift
+            # reports write to release repositories and are rare, so they
+            # share this worker.
             RELEASE_CHANGE: DeliveryWorker(
                 "release-changes",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({RELEASE_CHANGE}), stop_requested=stop_requested
+                    frozenset({RELEASE_CHANGE, DRIFT_REPORT}),
+                    stop_requested=stop_requested,
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,
@@ -322,6 +327,7 @@ class HuggingFaceModule:
             "publish_release": release_change,
             "promote_build": release_change,
             "withdraw_build": release_change,
+            "write_drift_report": ("receipt", self._write_drift_report),
         }
 
     def _run_files_receipt(self, message: JsonObject) -> dict[str, Any]:
@@ -484,6 +490,11 @@ class HuggingFaceModule:
                 ),
             )
         return receipt
+
+    def _write_drift_report(self, message: JsonObject) -> dict[str, Any]:
+        if self.queue is None:
+            raise AssertionError
+        return hand_over_drift_report(self.queue, message, now=self.clock())
 
     def _handover_receipt(self, message: JsonObject) -> dict[str, Any] | None:
         if self.queue is None:

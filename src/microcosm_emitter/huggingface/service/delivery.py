@@ -1,7 +1,8 @@
 """Delivery cycles: at most one Hugging Face commit per repository per cycle.
 
 Each cycle finds the repositories with work due, leases each one, and makes
-one commit: a due job (a dataset bundle or a release change), or every
+one commit: a due job (a dataset bundle, a release change or a drift
+report), or every
 pending staging run file of that repository at once. The module runs the
 run-file cycle on the host's thread and each job kind's cycle on its own
 worker thread (see ``workers``), so a long upload holds only its own
@@ -20,6 +21,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from microcosm_emitter.huggingface.service.bundles import stage_bundle
+from microcosm_emitter.huggingface.service.drift import (
+    DriftOutcome,
+    deliver_drift_report,
+    drift_receipt_fields,
+    expired_drift_report,
+)
 from microcosm_emitter.huggingface.service.hub import UPLOAD_FAILED, DatasetRepository
 from microcosm_emitter.huggingface.service.releases import (
     ReleaseOutcome,
@@ -33,6 +40,7 @@ from microcosm_emitter.huggingface.service.requests import (
 )
 from microcosm_emitter.huggingface.service.run_files import commit_run_files
 from microcosm_emitter.submissions.planning import wants_releases_record
+from microcosm_emitter_interface.drift import DRIFT_REPORT
 from microcosm_emitter_interface.publication import RELEASE_CHANGE
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
 
@@ -54,10 +62,11 @@ REPOSITORY_LEASE_SECONDS = 120.0
 LEASE_RENEWAL_SECONDS = 30.0
 #: The job kinds this emitter delivers.
 DATASET_BUNDLE = "dataset_bundle"
-SUPPORTED_JOB_KINDS = frozenset({DATASET_BUNDLE, RELEASE_CHANGE})
-#: Job kinds that skip the spacing between commits: release changes are rare
-#: and a build waits for them. Bundles and run files keep it.
-UNSPACED_JOB_KINDS = frozenset({RELEASE_CHANGE})
+SUPPORTED_JOB_KINDS = frozenset({DATASET_BUNDLE, RELEASE_CHANGE, DRIFT_REPORT})
+#: Job kinds that skip the spacing between commits: release changes and drift
+#: reports are rare and their caller waits for them. Bundles and run files
+#: keep it.
+UNSPACED_JOB_KINDS = frozenset({RELEASE_CHANGE, DRIFT_REPORT})
 CREDENTIAL_MISSING = "CREDENTIAL_MISSING"
 CREDENTIAL_MISSING_MESSAGE = (
     "Microcosm Hugging Face uploads are paused: no Hugging Face credential was "
@@ -112,9 +121,10 @@ class _DeliveryWork:
 class _JobResult:
     """One attempt at a job, as its receipt and the queue record it.
 
-    ``revision`` is the attempt's commit; ``message`` and ``current`` are
-    recorded only for a release change. ``kept_files`` are kept with the
-    hand-over for its other destinations, outside the receipt.
+    ``revision`` is the attempt's commit; ``message`` is recorded only for a
+    release change or drift report, and ``current`` only for a release
+    change. ``kept_files`` are kept with the hand-over for its other
+    destinations, outside the receipt.
     """
 
     status: str
@@ -410,7 +420,8 @@ class HuggingFaceDelivery:
     def _claim_job(self, repository: str, kinds: frozenset[str]) -> ClaimedJob | None:
         """Claim the next due job of ``kinds``, or return ``None``.
 
-        Before the commit spacing has elapsed, only a release change is claimed.
+        Before the commit spacing has elapsed, only a release change or a drift
+        report is claimed.
         """
         now = self.clock()
         if not self.queue.commit_spacing_elapsed(repository, now):
@@ -439,6 +450,12 @@ class HuggingFaceDelivery:
                 release=job.request["release"],
                 build=job.request["build"],
                 current=result.current,
+            )
+        elif job.kind == DRIFT_REPORT:
+            receipt.update(
+                message=result.message,
+                commit=result.revision,
+                **drift_receipt_fields(job.request),
             )
         else:
             receipt.update(
@@ -474,6 +491,15 @@ class HuggingFaceDelivery:
                 # Its collector row submits the releases.json at the
                 # receipt's commit, which the writer had in hand.
                 kept_files = {RELEASES_RECORD_PATH: outcome.record}
+        elif job.kind == DRIFT_REPORT:
+            outcome = deliver_drift_report(
+                hub,
+                job.request,
+                job.files,
+                requested_at=job.created_at,
+                now=self.clock(),
+            )
+            revision, message = outcome.commit, outcome.message
         else:
             outcome = stage_bundle(hub, job.request, job.files)
             revision, message = outcome.revision, None
@@ -539,6 +565,17 @@ class HuggingFaceDelivery:
                 )
         return newest_requests
 
+    def _expired(self, job: ClaimedJob) -> ReleaseOutcome | DriftOutcome | None:
+        """Return a refusal for a release change or drift report that waited too long.
+
+        Bundles never expire, so ``None`` for them.
+        """
+        if job.kind == RELEASE_CHANGE:
+            return expired_change(job.created_at, self.clock())
+        if job.kind == DRIFT_REPORT:
+            return expired_drift_report(job.created_at, self.clock())
+        return None
+
     def _credential_missing(self, held: HeldLeases, work: _DeliveryWork) -> None:
         repository = held.repository
         self.warn_once(CREDENTIAL_MISSING, CREDENTIAL_MISSING_MESSAGE)
@@ -548,11 +585,7 @@ class HuggingFaceDelivery:
             held.stop()
             if held.job is None:
                 raise AssertionError
-            expired = (
-                expired_change(job.created_at, self.clock())
-                if job.kind == RELEASE_CHANGE
-                else None
-            )
+            expired = self._expired(job)
             if expired is not None:
                 # Final even without a credential: a later login must not
                 # apply a change requested long before.

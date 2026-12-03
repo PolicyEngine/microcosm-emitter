@@ -1,0 +1,39 @@
+{
+  "protocol_version": 1,
+  "module": "huggingface",
+  "kind": "query",
+  "sequence": 16,
+  "files": {
+    "drift_manifest.json": "{\"release\":\"fixture-release\",\"build\":\"fixture-build\",\"model\":\"policyengine-uk\",\"model_version\":\"2.50.0\"}",
+    "calibration_targets.json": "{\"targets\":[]}"
+  },
+  "body": {
+    "protocol_version": 1,
+    "command": "write_drift_report",
+    "request_id": "fixture-request",
+    "repository": "policyengine/fixture-private",
+    "release": "fixture-release",
+    "build": "fixture-build",
+    "model": "policyengine-uk",
+    "model_version": "2.50.0",
+    "files": [
+      {
+        "name": "drift_manifest.json",
+        "role": "drift_manifest",
+        "local_path": "{directory}/drift_manifest.json",
+        "sha256": "ad97a5bad6b08e7fc2ea137333d72072d9c87d5011b8fb3f386314899bba7dbb",
+        "bytes": 104
+      },
+      {
+        "name": "calibration_targets.json",
+        "role": "calibration_targets",
+        "local_path": "{directory}/calibration_targets.json",
+        "sha256": "cf859a846328f56dfd4fd27937e62d2f46676ae0cb5fa343b5b1da2ab791f912",
+        "bytes": 14
+      }
+    ]
+  },
+  "response_keys": [
+    "receipt"
+  ]
+}

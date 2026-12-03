@@ -158,6 +158,7 @@ def test_hand_over_codes_and_limits_are_defined_once():
         "PRESERVED_FILES_MISSING",
         "PRESERVED_BYTES_CHANGED",
         "RELEASE_CHANGE",
+        "DRIFT_REPORT",
         # The exit codes of `telemetry-token` and `status`, which the
         # interface's command calls read.
         "EXIT_MISSING_CREDENTIAL",

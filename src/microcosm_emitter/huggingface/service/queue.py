@@ -11,9 +11,9 @@ Two record shapes share the hand-over database:
   handed-over bytes, so a commit carries the latest state of every pending
   path at once. One commit per repository per cycle replaces Microcosm's one
   ``upload_file`` commit per file.
-- **Jobs** (dataset bundles and release changes) follow the graph queue's
-  pattern: a row per hand-over and destination, a lease while a worker holds
-  it, retries with backoff, and a receipt.
+- **Jobs** (dataset bundles, release changes and drift reports) follow the
+  graph queue's pattern: a row per hand-over and destination, a lease while
+  a worker holds it, retries with backoff, and a receipt.
 
 A per-repository schedule spaces commits and leases the repository to one
 writer on this machine at a time.
@@ -76,8 +76,9 @@ __all__ = [
 #: of run files or dataset bundles, even for hand-overs that ask to be
 #: committed at the next cycle. A cycle checks it when it lists the
 #: repository and again once it has leased it, because another thread may
-#: have committed in between. Release changes, which are rare and which a
-#: build waits for, ignore it, as does the commit at shutdown; other
+#: have committed in between. Release changes and drift reports, which are
+#: rare and which their caller waits for, ignore it, as does the commit at
+#: shutdown; other
 #: machines' commits are not counted.
 MIN_COMMIT_SPACING_SECONDS = 10.0
 
@@ -278,8 +279,8 @@ class HandoverQueue(HandoverJobs):
         """Whether this machine's last commit to the repository is far enough back.
 
         The spacing keeps bursts of commits, each starting the dataset
-        repository's webhook, from reaching the Hub; only release changes,
-        which are rare and explicit, skip it.
+        repository's webhook, from reaching the Hub; only release changes and
+        drift reports, which are rare and explicit, skip it.
         """
         return (
             schedule is None
