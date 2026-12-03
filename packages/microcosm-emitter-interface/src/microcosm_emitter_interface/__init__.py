@@ -15,6 +15,7 @@ from microcosm_emitter_interface.commands import (
     emitter_version,
     telemetry_token,
 )
+from microcosm_emitter_interface.drift import DriftFile, WriteDriftReport
 from microcosm_emitter_interface.launcher import (
     COMMAND_ENVIRONMENT_VARIABLE,
     DEFAULT_COMMAND,
@@ -47,6 +48,7 @@ __all__ = [
     "BundleFile",
     "CollectorProvenance",
     "CommandFailure",
+    "DriftFile",
     "EmitterClient",
     "EmitterStartupError",
     "EmitterStatus",
@@ -65,6 +67,7 @@ __all__ = [
     "TelemetrySettings",
     "TelemetryToken",
     "WithdrawBuild",
+    "WriteDriftReport",
     "default_handover_database_path",
     "default_spool_path",
     "emitter_status",

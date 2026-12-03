@@ -38,6 +38,8 @@ from microcosm_emitter_interface.submissions import CollectorProvenance
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from microcosm_emitter_interface.drift import DriftFile
+
 #: Transport bounds for one staging run file and one hand-over. Microcosm's
 #: staging contract keeps its own, smaller limits.
 MAX_RUN_FILE_BYTES = 32 * 1024 * 1024
@@ -214,7 +216,9 @@ class BundleHandOver:
     copied: dict[str, bytes] = field(default_factory=dict)
 
 
-def copy_small_files(files: Sequence[BundleFile | ReleaseFile]) -> dict[str, bytes]:
+def copy_small_files(
+    files: Sequence[BundleFile | ReleaseFile | DriftFile],
+) -> dict[str, bytes]:
     """Read the smallest files within the copy limits; check each digest.
 
     A copied file must hold exactly its declared bytes now, since the build

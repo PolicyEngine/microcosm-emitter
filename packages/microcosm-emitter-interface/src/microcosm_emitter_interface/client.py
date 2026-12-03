@@ -26,6 +26,7 @@ from microcosm_emitter_interface.bundles import (
     unavailable_write_access,
 )
 from microcosm_emitter_interface.drift import (
+    DriftReportReceipt,
     WriteDriftReport,
     unavailable_drift_receipt,
 )
@@ -656,10 +657,30 @@ class EmitterClient:
 
     def write_drift_report(
         self, request: WriteDriftReport, *, wait_seconds: float = 60.0
-    ) -> dict[str, Any]:
-        """Stand-in: sends nothing."""
-        del wait_seconds
-        return unavailable_drift_receipt(request)
+    ) -> DriftReportReceipt:
+        """Queue a drift report; wait up to ``wait_seconds`` for it to settle.
+
+        The emitter writes the report's files once to
+        ``drift/<release>/<build>/<model>_<model_version>/`` in the build's
+        release repository (``WriteDriftReport``). A receipt still
+        ``pending`` after the wait means the emitter is still retrying; ask
+        again with ``drift_report_receipt``. A report still pending an hour
+        after it was handed over is ``refused`` with ``REQUEST_EXPIRED``.
+        """
+        response = self._query(
+            HUGGING_FACE_MODULE,
+            request.message,
+            kind="drift",
+            timeout=FILE_REQUEST_TIMEOUT_SECONDS,
+        )
+        value = None if response is None else response.get("receipt")
+        if not isinstance(value, dict):
+            return unavailable_drift_receipt(request)
+        return cast("DriftReportReceipt", self._wait_until_settled(value, wait_seconds))
+
+    def drift_report_receipt(self, handover_id: str) -> DriftReportReceipt | None:
+        """Return a drift report's latest receipt, or None without an answer."""
+        return cast("DriftReportReceipt | None", self._handover_receipt(handover_id))
 
     def release_receipt(self, handover_id: str) -> ReleaseReceipt | None:
         """Return a release change's latest receipt, or None without an answer."""

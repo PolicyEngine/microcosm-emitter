@@ -5,9 +5,9 @@ answers with its receipt. Commits happen on worker threads:
 
 - staging run-file commits, and the commit at shutdown, on the host's worker
   thread (``tick`` and ``close``);
-- dataset bundle uploads and release changes, which can take minutes, each
-  on the module's own ``DeliveryWorker``, so they never delay those (see
-  ``workers``).
+- dataset bundle uploads, and release changes with drift reports, which can
+  take minutes, each on the module's own ``DeliveryWorker``, so they never
+  delay those (see ``workers``).
 """
 
 from __future__ import annotations
@@ -65,6 +65,7 @@ from microcosm_emitter.submissions.planning import (
     submitted_file_names,
     wants_collector_submission,
 )
+from microcosm_emitter_interface.drift import DRIFT_REPORT
 from microcosm_emitter_interface.identifiers import repository_identifier
 from microcosm_emitter_interface.publication import RELEASE_CHANGE, PublishRelease
 
@@ -234,11 +235,14 @@ class HuggingFaceModule:
                 on_error=self._worker_error,
             ),
             # A publication uploads release files too; it never waits for a
-            # bundle upload to another repository, nor holds one up.
+            # bundle upload to another repository, nor holds one up. Drift
+            # reports write to release repositories and are rare, so they
+            # share this worker.
             RELEASE_CHANGE: DeliveryWorker(
                 "release-changes",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({RELEASE_CHANGE}), stop_requested=stop_requested
+                    frozenset({RELEASE_CHANGE, DRIFT_REPORT}),
+                    stop_requested=stop_requested,
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,

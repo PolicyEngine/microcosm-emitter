@@ -15,8 +15,9 @@ REPOSITORY_IDENTIFIER: Final = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
 )
 ROLE_IDENTIFIER: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-#: Folders that only the release writer changes; staging never writes there.
-RESERVED_PREFIXES: Final = frozenset({"releases"})
+#: Top-level folders that staging never writes: ``releases``, which only the
+#: release writer changes, and ``drift``, which only the drift writer does.
+RESERVED_PREFIXES: Final = frozenset({"releases", "drift"})
 
 
 def safe_identifier(value: object, *, label: str) -> str:
@@ -55,11 +56,11 @@ def role_identifier(value: object, *, label: str = "role") -> str:
 
 
 def repository_prefix(value: object) -> str:
-    """Return ``value`` if it is a folder of safe segments not reserved for releases.
+    """Return ``value`` if it is a folder of safe segments in no reserved folder.
 
     Each ``/``-separated segment must be a safe identifier, and the first may
-    not be in ``RESERVED_PREFIXES`` (``releases``). Raise ``ValueError``
-    otherwise.
+    not be in ``RESERVED_PREFIXES`` (``releases`` or ``drift``). Raise
+    ``ValueError`` otherwise.
     """
     if not isinstance(value, str) or not value:
         error_message = "prefix must be a nonempty relative folder."
