@@ -420,7 +420,8 @@ class HuggingFaceDelivery:
     def _claim_job(self, repository: str, kinds: frozenset[str]) -> ClaimedJob | None:
         """Claim the next due job of ``kinds``, or return ``None``.
 
-        Before the commit spacing has elapsed, only a release change is claimed.
+        Before the commit spacing has elapsed, only a release change or a drift
+        report is claimed.
         """
         now = self.clock()
         if not self.queue.commit_spacing_elapsed(repository, now):

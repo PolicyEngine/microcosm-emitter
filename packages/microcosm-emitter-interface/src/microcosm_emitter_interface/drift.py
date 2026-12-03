@@ -44,6 +44,7 @@ for example once a refused report's cause is gone.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -87,6 +88,8 @@ MODEL_VERSION: Final = re.compile(
     rf"(?:\.post{_NUMBER})?(?:\.dev{_NUMBER})?$"
 )
 _SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
+#: File names the Hub refuses to commit (huggingface_hub's forbidden folders).
+HUB_REFUSED_NAMES: Final = frozenset({".git", ".cache"})
 
 
 def model_name(value: object) -> str:
@@ -205,12 +208,15 @@ class DriftFile:
         """Raise ``ValueError`` for an invalid name, role, digest or size.
 
         The name must be a bare file name and may not be a ``latest*.json``
-        pointer file.
+        pointer file, ``.git`` or ``.cache``, which the Hub refuses.
         """
         bare_file_name(self.name, label="drift file name")
         role_identifier(self.role)
         if is_pointer_file(self.name):
             error_message = "A drift file may not be a latest*.json pointer."
+            raise ValueError(error_message)
+        if self.name in HUB_REFUSED_NAMES:
+            error_message = "A drift file name may not be .git or .cache."
             raise ValueError(error_message)
         if not isinstance(self.sha256, str) or not _SHA256.fullmatch(self.sha256):
             error_message = "sha256 must be a lowercase hexadecimal digest."
@@ -339,20 +345,12 @@ def unavailable_drift_receipt(request: WriteDriftReport) -> DriftReportReceipt:
 
     ``handover_id`` is empty when the request's files cannot be converted.
     """
-    try:
-        handover_id = request.handover_id()
     # No call raises into the build: a local path that cannot be resolved,
     # whatever its conversion raises, or a message that cannot be converted to
     # JSON, gives an empty handover_id.
-    except (
-        AttributeError,
-        LookupError,
-        OSError,
-        RuntimeError,
-        TypeError,
-        ValueError,
-    ):
-        handover_id = ""
+    handover_id = ""
+    with contextlib.suppress(Exception):
+        handover_id = request.handover_id()
     return {
         "handover_id": handover_id,
         "status": "unavailable",

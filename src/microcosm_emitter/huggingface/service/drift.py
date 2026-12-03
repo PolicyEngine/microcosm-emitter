@@ -8,12 +8,12 @@ receipt. ``deliver_drift_report`` applies a queued report on a worker thread:
    the report's folder or inside the releases folder, a ``latest*.json``
    file (``drift_path_violations``) and a ``drift_manifest.json`` that does
    not name the report;
-2. read ``main``'s head, its file list and ``releases.json``;
+2. read ``main``'s head and its file list;
 3. if the report's folder exists, report it ``published`` with the commit
    that added it when it holds exactly the report's files (the same names and
    SHA-256 digests), and refuse it otherwise (``DRIFT_FOLDER_EXISTS``);
-4. refuse a build that ``releases.json`` does not list (``BUILD_NOT_LISTED``)
-   or lists as withdrawn (``BUILD_WITHDRAWN``);
+4. read ``releases.json``, and refuse a build that it does not list
+   (``BUILD_NOT_LISTED``) or lists as withdrawn (``BUILD_WITHDRAWN``);
 5. run the release checks on the commit (``check_commit``: nothing in an
    existing build folder, no ``latest*.json`` file);
 6. commit the report's files with ``parent_commit`` set to that head, and
@@ -21,7 +21,8 @@ receipt. ``deliver_drift_report`` applies a queued report on a worker thread:
 
 The writer never writes ``releases.json``, so no release's current build
 changes. A report still pending ``RELEASE_CHANGE_EXPIRY_SECONDS`` after its
-hand-over is refused with ``REQUEST_EXPIRED``, as a release change is.
+hand-over is refused with ``REQUEST_EXPIRED``, as a release change is, unless
+its folder already holds its files.
 """
 
 from __future__ import annotations
@@ -428,25 +429,19 @@ def _attempt_drift_report(
     Returns ``None`` when another commit landed first, so that the report is
     written again at the new head.
     """
-    try:
-        head = repository.head_revision()
-        files = repository.list_files(revision=head)
-        record = (
-            ReleasesRecord.parse(
-                repository.download(RELEASES_RECORD_PATH, revision=head)
-            )
-            if RELEASES_RECORD_PATH in files
-            else ReleasesRecord.empty()
-        )
-    except ReleaseRecordError as error:
-        return _refused_for(error.violations)
-    except HUB_FAILURES:
-        return _pending(REPOSITORY_UNAVAILABLE)
+    state = _read_head(repository)
+    if isinstance(state, DriftOutcome):
+        return state
+    head, files = state
     # A folder that exists is reported first: a retry whose earlier commit
-    # landed finds it even if the build was withdrawn since.
-    existing = sorted(path for path in files if path.startswith(f"{write.folder}/"))
+    # landed finds it even if the build was withdrawn, or releases.json
+    # became unreadable, since.
+    existing = _files_under(files, write.folder)
     if existing:
-        return _already_written(repository, write, existing, head)
+        return _already_written(repository, write.report, existing, head)
+    record = _read_record(repository, head, files)
+    if isinstance(record, DriftOutcome):
+        return record
     refusal = _unlisted(record, write.report)
     if refusal is not None:
         return refusal
@@ -461,6 +456,40 @@ def _attempt_drift_report(
     if violations:
         return _refused_for(violations)
     return _commit_report(repository, write, head)
+
+
+def _read_head(repository: DatasetRepository) -> tuple[str, list[str]] | DriftOutcome:
+    """Return ``main``'s head and its file list, or the pending outcome."""
+    try:
+        head = repository.head_revision()
+        files = repository.list_files(revision=head)
+    except HUB_FAILURES:
+        return _pending(REPOSITORY_UNAVAILABLE)
+    return head, files
+
+
+def _files_under(files: list[str], folder: str) -> list[str]:
+    return sorted(path for path in files if path.startswith(f"{folder}/"))
+
+
+def _read_record(
+    repository: DatasetRepository, head: str, files: list[str]
+) -> ReleasesRecord | DriftOutcome:
+    """Return ``releases.json`` at ``head``, an empty record without one.
+
+    A record that breaks the publication rules refuses the report; a Hub
+    failure leaves it pending.
+    """
+    if RELEASES_RECORD_PATH not in files:
+        return ReleasesRecord.empty()
+    try:
+        content = repository.download(RELEASES_RECORD_PATH, revision=head)
+    except HUB_FAILURES:
+        return _pending(REPOSITORY_UNAVAILABLE)
+    try:
+        return ReleasesRecord.parse(content)
+    except ReleaseRecordError as error:
+        return _refused_for(error.violations)
 
 
 def _unlisted(record: ReleasesRecord, report: WriteDriftReport) -> DriftOutcome | None:
@@ -486,7 +515,10 @@ def _unlisted(record: ReleasesRecord, report: WriteDriftReport) -> DriftOutcome 
 
 
 def _already_written(
-    repository: DatasetRepository, write: _DriftWrite, existing: list[str], head: str
+    repository: DatasetRepository,
+    report: WriteDriftReport,
+    existing: list[str],
+    head: str,
 ) -> DriftOutcome:
     """Report a folder holding exactly this report's files; refuse any other.
 
@@ -497,11 +529,10 @@ def _already_written(
     pending (``REPOSITORY_UNAVAILABLE``), so a receipt never names another
     commit.
     """
-    expected = {
-        f"{write.folder}/{item.name}": item.sha256 for item in write.report.files
-    }
+    folder = report.folder
+    expected = {f"{folder}/{item.name}": item.sha256 for item in report.files}
     exists = _refused(
-        DRIFT_FOLDER_EXISTS, f"{write.folder}/ already holds another drift report."
+        DRIFT_FOLDER_EXISTS, f"{folder}/ already holds another drift report."
     )
     if existing != sorted(expected):
         return exists
@@ -513,7 +544,7 @@ def _already_written(
         )
         commit = (
             repository.last_commit_summary(
-                f"{write.folder}/{DRIFT_MANIFEST_NAME}", revision=head
+                f"{folder}/{DRIFT_MANIFEST_NAME}", revision=head
             )[0]
             if same
             else None
@@ -565,13 +596,35 @@ def deliver_drift_report(
     """Apply a queued drift report, unless it has waited too long.
 
     ``request`` is the queued message, ``copies`` the bytes copied at
-    hand-over, and ``requested_at`` when it was handed over.
+    hand-over, and ``requested_at`` when it was handed over. Once the report
+    has waited too long, nothing is committed: it is ``published`` only if
+    its folder already holds its files (an earlier commit landed though its
+    answer was lost), and otherwise refused with ``REQUEST_EXPIRED``.
     """
-    expired = expired_drift_report(requested_at, now)
-    if expired is not None:
-        return expired
     try:
         report = drift_report_from_message(request)
     except RequestRefusedError as refusal:
         return _refused(refusal.code)
+    expired = expired_drift_report(requested_at, now)
+    if expired is not None:
+        return _landed_or(repository, report, expired)
     return apply_drift_report(repository, report, copies=copies)
+
+
+def _landed_or(
+    repository: DatasetRepository, report: WriteDriftReport, expired: DriftOutcome
+) -> DriftOutcome:
+    """Return ``published`` if the report's folder holds its files, else ``expired``.
+
+    Any other answer, a Hub failure included, gives ``expired``, which is
+    final.
+    """
+    state = _read_head(repository)
+    if isinstance(state, DriftOutcome):
+        return expired
+    head, files = state
+    existing = _files_under(files, report.folder)
+    if not existing:
+        return expired
+    outcome = _already_written(repository, report, existing, head)
+    return outcome if outcome.status == "published" else expired
