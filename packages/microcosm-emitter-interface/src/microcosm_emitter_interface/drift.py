@@ -130,10 +130,12 @@ def drift_path_violations(paths: Collection[str], *, folder: str) -> list[Violat
 
     A path inside the releases folder, and so inside any build folder, is
     ``INSIDE_RELEASES_FOLDER``; any other path outside the report's
-    ``folder`` (``releases.json`` among them) is ``OUTSIDE_DRIFT_FOLDER``; a
-    ``latest*.json`` file name is ``POINTER_FILE_WRITE``.
+    ``folder`` (``releases.json`` among them), or a ``folder`` that is not
+    under ``drift/``, is ``OUTSIDE_DRIFT_FOLDER``; a ``latest*.json`` file
+    name is ``POINTER_FILE_WRITE``.
     """
     violations = []
+    in_drift_folder = folder.startswith(f"{DRIFT_FOLDER}/")
     for path in sorted(paths):
         if path.split("/", 1)[0] == RELEASES_FOLDER:
             violations.append(
@@ -143,9 +145,14 @@ def drift_path_violations(paths: Collection[str], *, folder: str) -> list[Violat
                     "release writer changes.",
                 )
             )
-        elif not path.startswith(f"{folder}/"):
+        elif not in_drift_folder or not path.startswith(f"{folder}/"):
             violations.append(
-                Violation("OUTSIDE_DRIFT_FOLDER", f"{path} is outside {folder}/.")
+                Violation(
+                    "OUTSIDE_DRIFT_FOLDER",
+                    f"{path} is outside {folder}/."
+                    if in_drift_folder
+                    else f"{path} is outside the {DRIFT_FOLDER}/ folder.",
+                )
             )
         if is_pointer_file(path):
             violations.append(
@@ -334,9 +341,17 @@ def unavailable_drift_receipt(request: WriteDriftReport) -> DriftReportReceipt:
     """
     try:
         handover_id = request.handover_id()
-    # No call raises into the build: a local path that cannot be resolved, or
-    # a message that cannot be converted to JSON, gives an empty handover_id.
-    except (OSError, RuntimeError, TypeError, ValueError):
+    # No call raises into the build: a local path that cannot be resolved,
+    # whatever its conversion raises, or a message that cannot be converted to
+    # JSON, gives an empty handover_id.
+    except (
+        AttributeError,
+        LookupError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ):
         handover_id = ""
     return {
         "handover_id": handover_id,

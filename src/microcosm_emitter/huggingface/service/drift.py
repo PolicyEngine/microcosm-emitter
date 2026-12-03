@@ -9,11 +9,11 @@ receipt. ``deliver_drift_report`` applies a queued report on a worker thread:
    file (``drift_path_violations``) and a ``drift_manifest.json`` that does
    not name the report;
 2. read ``main``'s head, its file list and ``releases.json``;
-3. refuse a build that ``releases.json`` does not list (``BUILD_NOT_LISTED``)
-   or lists as withdrawn (``BUILD_WITHDRAWN``);
-4. if the report's folder exists, report it ``published`` with the commit
+3. if the report's folder exists, report it ``published`` with the commit
    that added it when it holds exactly the report's files (the same names and
    SHA-256 digests), and refuse it otherwise (``DRIFT_FOLDER_EXISTS``);
+4. refuse a build that ``releases.json`` does not list (``BUILD_NOT_LISTED``)
+   or lists as withdrawn (``BUILD_WITHDRAWN``);
 5. run the release checks on the commit (``check_commit``: nothing in an
    existing build folder, no ``latest*.json`` file);
 6. commit the report's files with ``parent_commit`` set to that head, and
@@ -83,9 +83,18 @@ DRIFT_FOLDER_EXISTS: Final = "DRIFT_FOLDER_EXISTS"
 #: What a Hub call raises when the Hub did not answer as expected: an HTTP or
 #: connection error (``httpx.HTTPError``, which ``HfHubHTTPError`` extends),
 #: a file or HTTP error that extends ``OSError``, or an answer the client
-#: could not use (``RuntimeError``, ``ValueError``). Each leaves the report
-#: pending for a retry.
-HUB_FAILURES: Final = (httpx.HTTPError, OSError, RuntimeError, ValueError)
+#: could not use (``AttributeError``, ``LookupError``, ``RuntimeError``,
+#: ``TypeError``, ``ValueError``). Each leaves the report pending for a
+#: retry, so every attempt is recorded.
+HUB_FAILURES: Final = (
+    httpx.HTTPError,
+    OSError,
+    AttributeError,
+    LookupError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
 type DriftStatus = Literal["pending", "published", "refused"]
 
 
@@ -433,12 +442,14 @@ def _attempt_drift_report(
         return _refused_for(error.violations)
     except HUB_FAILURES:
         return _pending(REPOSITORY_UNAVAILABLE)
-    refusal = _unlisted(record, write.report)
-    if refusal is not None:
-        return refusal
+    # A folder that exists is reported first: a retry whose earlier commit
+    # landed finds it even if the build was withdrawn since.
     existing = sorted(path for path in files if path.startswith(f"{write.folder}/"))
     if existing:
         return _already_written(repository, write, existing, head)
+    refusal = _unlisted(record, write.report)
+    if refusal is not None:
+        return refusal
     # releases.json is unchanged, so the record is the same before and after.
     violations = check_commit(
         before_files=files,
@@ -480,9 +491,11 @@ def _already_written(
     """Report a folder holding exactly this report's files; refuse any other.
 
     Its files must have the report's names and SHA-256 digests. The receipt's
-    commit is the one that last changed the folder's manifest, which is the
-    commit that added the folder, since a drift folder is written once; the
-    head when the Hub does not report it.
+    commit is the one that last changed the folder's manifest at ``head``,
+    which is the commit that added the folder, since a drift folder is
+    written once. While the Hub does not report that commit, the report stays
+    pending (``REPOSITORY_UNAVAILABLE``), so a receipt never names another
+    commit.
     """
     expected = {
         f"{write.folder}/{item.name}": item.sha256 for item in write.report.files
@@ -499,7 +512,9 @@ def _already_written(
             for path, digest in expected.items()
         )
         commit = (
-            repository.last_commit(f"{write.folder}/{DRIFT_MANIFEST_NAME}")
+            repository.last_commit_summary(
+                f"{write.folder}/{DRIFT_MANIFEST_NAME}", revision=head
+            )[0]
             if same
             else None
         )
@@ -507,7 +522,9 @@ def _already_written(
         return _pending(REPOSITORY_UNAVAILABLE)
     if not same:
         return exists
-    return DriftOutcome("published", commit=commit or head)
+    if commit is None:
+        return _pending(REPOSITORY_UNAVAILABLE)
+    return DriftOutcome("published", commit=commit)
 
 
 def _commit_report(
@@ -519,14 +536,16 @@ def _commit_report(
     landed first.
     """
     report = write.report
-    operations = [
-        add_operation(path, content) for path, content in write.contents.items()
-    ]
     message = (
         f"Write the drift report of build {report.build} of {report.release} "
         f"under {report.model} {report.model_version}"
     )
     try:
+        # A file uploaded from its path that was removed since it was checked
+        # fails here, and is tried again like a failed upload.
+        operations = [
+            add_operation(path, content) for path, content in write.contents.items()
+        ]
         commit = repository.commit(operations, message=message, parent_commit=head)
     except HUB_FAILURES as error:
         if is_parent_conflict(error):
