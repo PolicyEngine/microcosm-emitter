@@ -1,9 +1,10 @@
 """Jobs in the Hugging Face module's hand-over database.
 
-Dataset bundles and release changes follow the graph queue's pattern: a row
-per hand-over and destination, a lease while a worker holds it, retries with
-backoff, and a receipt. ``HandoverQueue`` in ``queue.py`` keeps these with the
-staging run files and repository schedules, and inherits the methods below.
+Dataset bundles, release changes and drift reports follow the graph queue's
+pattern: a row per hand-over and destination, a lease while a worker holds
+it, retries with backoff, and a receipt. ``HandoverQueue`` in ``queue.py``
+keeps these with the staging run files and repository schedules, and
+inherits the methods below.
 
 The definitions those parts share with the jobs live here too: the retry
 backoff, the destination and pending status, content digests and the

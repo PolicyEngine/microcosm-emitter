@@ -665,7 +665,8 @@ class EmitterClient:
         release repository (``WriteDriftReport``). A receipt still
         ``pending`` after the wait means the emitter is still retrying; ask
         again with ``drift_report_receipt``. A report still pending an hour
-        after it was handed over is ``refused`` with ``REQUEST_EXPIRED``.
+        after it was handed over is ``refused`` with ``REQUEST_EXPIRED``,
+        unless its folder already holds its files, when it is ``published``.
         """
         response = self._query(
             HUGGING_FACE_MODULE,

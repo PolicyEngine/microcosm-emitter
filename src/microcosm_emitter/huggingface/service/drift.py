@@ -409,10 +409,14 @@ def apply_drift_report(
 
     ``copies`` are the bytes copied at hand-over, by file name; every other
     file is checked again (``PRESERVED_FILES_MISSING`` stays pending,
-    ``PRESERVED_BYTES_CHANGED`` is refused) and uploaded from its path.
+    ``PRESERVED_BYTES_CHANGED`` is refused) and uploaded from its path. A
+    report whose folder already holds its files is ``published`` even when
+    such a file changed since, as after a commit whose answer was lost.
     """
     write = _drift_write(report, dict(copies or {}))
     if isinstance(write, DriftOutcome):
+        if write.error_code in {PRESERVED_FILES_MISSING, PRESERVED_BYTES_CHANGED}:
+            return _landed_or(repository, report, write)
         return write
     for _ in range(MAX_PARENT_CONFLICT_ATTEMPTS):
         outcome = _attempt_drift_report(repository, write)
@@ -612,19 +616,20 @@ def deliver_drift_report(
 
 
 def _landed_or(
-    repository: DatasetRepository, report: WriteDriftReport, expired: DriftOutcome
+    repository: DatasetRepository, report: WriteDriftReport, otherwise: DriftOutcome
 ) -> DriftOutcome:
-    """Return ``published`` if the report's folder holds its files, else ``expired``.
+    """Return ``published`` if the report's folder holds its files, else ``otherwise``.
 
-    Any other answer, a Hub failure included, gives ``expired``, which is
-    final.
+    Used when the report can no longer be written (it expired, or a file not
+    copied at hand-over is missing or changed). Any other answer, a Hub
+    failure included, gives ``otherwise``.
     """
     state = _read_head(repository)
     if isinstance(state, DriftOutcome):
-        return expired
+        return otherwise
     head, files = state
     existing = _files_under(files, report.folder)
     if not existing:
-        return expired
+        return otherwise
     outcome = _already_written(repository, report, existing, head)
-    return outcome if outcome.status == "published" else expired
+    return outcome if outcome.status == "published" else otherwise

@@ -22,7 +22,9 @@ outside the report's own folder, and it never changes ``releases.json``.
 - **Queued like a release change.** The receipt says whether the report was
   ``published``, is still ``pending`` (retried from the emitter's queue) or
   was ``refused`` by a rule; a report still pending an hour after it was
-  handed over is ``refused`` with ``REQUEST_EXPIRED``. Before answering, the
+  handed over is ``refused`` with ``REQUEST_EXPIRED``, unless its folder
+  already holds its files (a commit whose answer was lost), when it is
+  ``published``. Before answering, the
   emitter copies the report's small files into its queue, smallest first,
   each of at most 32 MiB and together at most 64 MiB, after checking each
   one's size and SHA-256, so the caller may delete them once the call has
@@ -33,8 +35,10 @@ The folder name joins the model's normalized package name (lowercase letters
 and digits in groups joined by single hyphens, such as ``policyengine-us``)
 and its normalized PEP 440 version without an epoch or local part (such as
 ``1.2.3``, ``2.0rc1`` or ``1.0.post1``) with an underscore, which neither can
-contain: ``policyengine-us_1.2.3``. Normalized forms give each version one
-folder. Constructing a request that breaks the rules raises ``ValueError``.
+contain: ``policyengine-us_1.2.3``. Each normalized version string has one
+folder; ``2.50`` and ``2.50.0`` are different strings, so pass the installed
+distribution's own version. Constructing a request that breaks the rules
+raises ``ValueError``.
 
 Every request carries a ``request_id``, a new random one unless the caller
 gives one. The emitter applies each request once: sending the same request
@@ -176,12 +180,7 @@ def drift_manifest_violation(
         manifest = json.loads(content)
     except (ValueError, UnicodeDecodeError, RecursionError):
         manifest = None
-    expected = {
-        "release": request.release,
-        "build": request.build,
-        "model": request.model,
-        "model_version": request.model_version,
-    }
+    expected = {key: getattr(request, key) for key in DRIFT_MANIFEST_KEYS}
     if isinstance(manifest, dict) and all(
         manifest.get(key) == value for key, value in expected.items()
     ):
@@ -322,8 +321,9 @@ class DriftReportReceipt(TypedDict):
     rule, for example ``BUILD_NOT_LISTED``, ``BUILD_WITHDRAWN``,
     ``DRIFT_FOLDER_EXISTS`` or ``DRIFT_MANIFEST_MISMATCH``, or is
     ``REQUEST_EXPIRED`` when the report was still pending an hour after it
-    was handed over. ``commit`` is the commit that added the report's folder
-    once ``published``. ``unavailable`` means no emitter accepted the report.
+    was handed over and its folder did not hold its files. ``commit`` is the
+    commit that added the report's folder once ``published``.
+    ``unavailable`` means no emitter accepted the report.
     """
 
     handover_id: str
