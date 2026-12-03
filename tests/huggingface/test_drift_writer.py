@@ -6,7 +6,10 @@ import json
 import pytest
 from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 
-from microcosm_emitter.huggingface.service.drift import apply_drift_report
+from microcosm_emitter.huggingface.service.drift import (
+    apply_drift_report,
+    deliver_drift_report,
+)
 from microcosm_emitter.huggingface.service.hub import DatasetRepository
 from microcosm_emitter.huggingface.service.releases import (
     RELEASE_CHANGE_EXPIRY_SECONDS,
@@ -328,6 +331,38 @@ def test_unexpected_hub_answers_leave_the_report_pending(
         True,
     )
     assert apply(hub, request).status == "published"
+
+
+def test_after_an_hour_only_a_report_that_landed_is_published(hub, tmp_path):
+    publish(hub, tmp_path, BUILD)
+    landed = drift_report(tmp_path)
+    first = apply(hub, landed)
+    repository = DatasetRepository(PRIVATE_REPOSITORY, hub)
+    late = RELEASE_CHANGE_EXPIRY_SECONDS + 1
+
+    def deliver(request):
+        return deliver_drift_report(
+            repository, request.message(), {}, requested_at=0.0, now=late
+        )
+
+    # Its commit landed though the answer was lost: the receipt names it.
+    assert (deliver(landed).status, deliver(landed).commit) == (
+        "published",
+        first.commit,
+    )
+    never_written = drift_report(tmp_path / "never", model_version="2.51.0")
+    assert deliver(never_written).error_code == "REQUEST_EXPIRED"
+    missing = drift_report(tmp_path / "missing", model_version="2.52.0")
+    missing.files[1].local_path.unlink()
+    assert deliver(missing).error_code == "REQUEST_EXPIRED"
+
+
+def test_a_written_report_is_reported_when_releases_json_is_unreadable(hub, tmp_path):
+    publish(hub, tmp_path, BUILD)
+    first = apply(hub, drift_report(tmp_path))
+    hub.write_directly(PRIVATE_REPOSITORY, {"releases.json": b"not json"})
+    again = apply(hub, drift_report(tmp_path / "again"))
+    assert (again.status, again.commit) == ("published", first.commit)
 
 
 def test_a_file_changed_after_the_hand_over_is_refused(hub, tmp_path):

@@ -110,7 +110,9 @@ def test_a_report_has_exactly_one_drift_manifest(tmp_path):
         report(tmp_path, files=(manifest_file(tmp_path), targets, targets))
 
 
-@pytest.mark.parametrize("name", ["tables/targets.json", "latest.json", "../x.json"])
+@pytest.mark.parametrize(
+    "name", ["tables/targets.json", "latest.json", "../x.json", ".git", ".cache"]
+)
 def test_drift_files_are_bare_names_and_never_pointer_files(tmp_path, name):
     with pytest.raises(ValueError, match=r"drift file name|pointer"):
         DriftFile(

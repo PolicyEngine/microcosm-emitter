@@ -392,16 +392,26 @@ def test_unconvertible_drift_report_arguments_report_failure(running):
         assert client.last_failure.reason == "invalid_arguments"
 
 
-class LookupFailingPath:
-    """A path-like argument whose conversion fails with a ``KeyError``."""
+class SyntheticPathError(Exception):
+    """An exception type no conversion is expected to raise."""
+
+
+class FailingPath:
+    """A path-like argument whose conversion raises ``error_type``."""
+
+    def __init__(self, error_type):
+        self.error_type = error_type
 
     def __fspath__(self):
         error_message = "synthetic path"
-        raise KeyError(error_message)
+        raise self.error_type(error_message)
 
 
+@pytest.mark.parametrize("error_type", [KeyError, SyntheticPathError])
 @pytest.mark.parametrize("running", [True, False], ids=["running", "no-emitter"])
-def test_a_drift_report_path_failing_with_another_error_reports_failure(running):
+def test_a_drift_report_path_failing_with_another_error_reports_failure(
+    running, error_type
+):
     import hashlib
 
     from microcosm_emitter_interface.drift import DriftFile, WriteDriftReport
@@ -417,7 +427,7 @@ def test_a_drift_report_path_failing_with_another_error_reports_failure(running)
             DriftFile(
                 name="drift_manifest.json",
                 role="drift_manifest",
-                local_path=LookupFailingPath(),
+                local_path=FailingPath(error_type),
                 sha256=hashlib.sha256(b"").hexdigest(),
                 bytes=0,
             ),
