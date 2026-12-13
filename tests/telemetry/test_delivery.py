@@ -912,14 +912,21 @@ def test_permanent_collector_rejection_retains_only_rejected_producer(
         assert len(requests) == request_count
         warning = capsys.readouterr().err
         assert warning.count("local-only for this run") == 1
-        if endpoint == "events":
-            assert f"HTTP {status}" in warning
-            assert "will not be retried" in warning
+        assert f"HTTP {status}" in warning
+        assert "organization member" not in warning
+        assert "will not be retried" in warning
+        if endpoint == "events" and status == 404:
+            assert "could not find the registered run" in warning
+            assert "Queued events will stay local" in warning
+        else:
+            assert f"rejected its {endpoint}" in warning
     finally:
         spool.close()
 
 
-def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatch):
+def test_a_refused_events_request_makes_only_that_run_local(
+    tmp_path, monkeypatch, capsys
+):
     """A 403 to the events request records the authorization refusal for the run.
 
     The run keeps its events, the collector is not asked again, and an
@@ -959,6 +966,11 @@ def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatc
         request_count = len(requests)
         assert not delivery.flush_once()
         assert len(requests) == request_count
+        warning = capsys.readouterr().err
+        assert warning.count("local-only for this run") == 1
+        assert "events request (HTTP 403)" in warning
+        assert "user is not authorized for this run" in warning
+        assert "organization member" not in warning
     finally:
         spool.close()
 

@@ -124,6 +124,11 @@ def _decode_response(body: bytes) -> dict[str, Any]:
     return response if isinstance(response, dict) else {}
 
 
+def _request_body(payload: Mapping[str, Any]) -> bytes:
+    """Encode a collector request for both size checks and transmission."""
+    return json.dumps(payload, separators=(",", ":")).encode()
+
+
 def _http_post(
     url: str,
     payload: Mapping[str, Any],
@@ -139,7 +144,7 @@ def _http_post(
     # follows no redirect.
     request = urllib.request.Request(  # noqa: S310
         url,
-        data=json.dumps(payload, separators=(",", ":")).encode(),
+        data=_request_body(payload),
         headers={
             "Authorization": f"Bearer {bearer_token}",
             "Content-Type": "application/json",
