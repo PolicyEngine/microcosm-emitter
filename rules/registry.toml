@@ -444,7 +444,7 @@ kind = "none"
 [[rule]]
 id = "emitter.protocol.released-fixtures-unchanged"
 category = "protocol"
-statement = "A released protocol fixture is never edited or removed, since each one's SHA-256 is pinned, and every fixture's protocol version is one this emitter accepts."
+statement = "A released protocol fixture is never edited, and is removed only together with its request, and only when no Microcosm release could send that request; each one's SHA-256 is pinned, and every fixture's protocol version is one this emitter accepts."
 rationale = "packages/microcosm-emitter-interface/README.md#compatibility"
 scope = ["packages/microcosm-emitter-interface/src/microcosm_emitter_interface/fixtures/protocol-v1/*.json"]
 tier = "mechanical"
@@ -455,6 +455,7 @@ kind = "pytest"
 nodes = [
   "tests/interface/test_protocol_fixtures.py::test_released_fixtures_are_unchanged",
   "tests/interface/test_protocol_fixtures.py::test_every_fixture_uses_a_protocol_version_this_emitter_accepts",
+  "tests/interface/test_protocol_fixtures.py::test_installed_command_refuses_the_removed_drift_report_request",
 ]
 [[rule.ci]]
 workflow = ".github/workflows/ci.yml"
