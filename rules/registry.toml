@@ -455,6 +455,7 @@ kind = "pytest"
 nodes = [
   "tests/interface/test_protocol_fixtures.py::test_released_fixtures_are_unchanged",
   "tests/interface/test_protocol_fixtures.py::test_every_fixture_uses_a_protocol_version_this_emitter_accepts",
+  "tests/interface/test_protocol_fixtures.py::test_installed_command_refuses_the_removed_drift_report_request",
 ]
 [[rule.ci]]
 workflow = ".github/workflows/ci.yml"
