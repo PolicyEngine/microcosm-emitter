@@ -145,6 +145,9 @@ class FakeCollector:
             for run_id in conflicted_run_ids or ()
         }
         self.producers: set[Run] = set()
+        # Conflicted run ids the collector has since lost: a 409 one got
+        # before the loss was still the collector's answer about the run.
+        self.lost_conflicts: set[str] = set()
         self.accepted: dict[Run, set[str]] = {}
         # (caller's run, kind, run asked about or None, status)
         self.requests: list[tuple[Run, str, Run | None, int]] = []
@@ -213,8 +216,11 @@ class FakeCollector:
         return status, body
 
     def forget(self, run_id: str) -> None:
-        """Lose a registered run. What was acknowledged stays on record here."""
+        """Lose a registered run. What was acknowledged stays on record here,
+        and so does a conflict the run had."""
 
+        if run_id in self.conflicted_run_ids:
+            self.lost_conflicts.add(run_id)
         self.owners.pop(run_id, None)
         self.metadata.pop(run_id, None)
         self.producers = {run for run in self.producers if run[0] != run_id}
@@ -408,7 +414,7 @@ def _assert_own_credential_only(host: Host) -> None:
     """The safety invariants, over everything recorded so far."""
 
     assert host.intrusions == []
-    conflicted = host.collector.conflicted_run_ids
+    conflicted = host.collector.conflicted_run_ids | host.collector.lost_conflicts
     for caller, run, reason, credential, at in host.local_only:
         # Local-only is final: nothing about the run reaches the collector after.
         later = host.collector.requests[at:]
@@ -1505,6 +1511,19 @@ def _start_build(host: Host, build: tuple[str | None, int]) -> Producer:
     malformed=set(),
     unfindable=set(),
     rescue_logins=(MEMBER + "alice", MEMBER + "bob"),
+)
+# Found at 1,500 examples: an adopted run refused with 409 is lost by the
+# collector afterwards. The 409 still justified the refusal (a test harness
+# that forgot the conflict with the run failed here, not the delivery).
+@example(
+    builds=[(None, 0), (None, 0)],
+    operations=[("kill", 0), ("kill", 0), ("start", (MEMBER + "alice", 0))]
+    + [("flush", 0), ("forget", 0)],
+    rejected=set(),
+    conflicted={0},
+    malformed=set(),
+    unfindable=set(),
+    rescue_logins=(None, None),
 )
 def test_no_service_decides_another_producers_run_from_its_own_credential(
     tmp_path_factory,
