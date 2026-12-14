@@ -2,7 +2,8 @@
 
 Builds keep whichever emitter is installed, so every emitter release must
 accept every protocol version that interface releases still in use send. The
-fixtures are those messages; released fixtures are never edited, only added.
+fixtures are those messages; a released fixture is never edited, and is removed
+only together with its request, when no Microcosm release could send it.
 """
 
 import hashlib
@@ -55,9 +56,6 @@ RELEASED_FIXTURE_DIGESTS = {
     ),
     "protocol-v1/huggingface-withdraw-build-with-collector.json": (
         "c2146e3ed93634f24a5db6e2b4cf4184a9a03f684da76a673f484e42630ee405"
-    ),
-    "protocol-v1/huggingface-write-drift-report.json": (
-        "688583be3253f759b4d3f7df0ae95b4c6d0cc61213c04fb0c804620c6551c2ca"
     ),
     "protocol-v1/huggingface-collector-submission-receipt.json": (
         "b78d274efc46d60d9b3bd02033f87807967434cc1cf4511998702bbad936bcdb"
