@@ -1,12 +1,14 @@
 """Each typed call sends exactly the message its protocol fixture records."""
 
 import dataclasses
+import importlib.util
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import microcosm_emitter_interface
 from microcosm_emitter_interface.bundles import BundleFile, StageDatasetBundle
 from microcosm_emitter_interface.client import EmitterClient
 from microcosm_emitter_interface.drift import DriftFile, WriteDriftReport
@@ -460,6 +462,16 @@ def test_module_settings_produce_the_recorded_configuration(tmp_path, name):
     assert CONFIGURED_BY[name](spool_path) == materialize(
         fixture, directory=tmp_path, spool_path=spool_path
     )
+
+
+def test_the_interface_has_no_drift_report_request():
+    """Only interface 0.21.0 could ask for a drift report; nothing called it."""
+    client_calls = {"write_drift_report", "drift_report_receipt"}
+    request_types = {"WriteDriftReport", "DriftFile"}
+    assert client_calls.isdisjoint(dir(EmitterClient))
+    assert request_types.isdisjoint(microcosm_emitter_interface.__all__)
+    assert request_types.isdisjoint(dir(microcosm_emitter_interface))
+    assert importlib.util.find_spec("microcosm_emitter_interface.drift") is None
 
 
 def test_calls_for_a_module_the_emitter_did_not_load_are_not_sent(tmp_path):

@@ -5,6 +5,7 @@ accept every protocol version that interface releases still in use send. The
 fixtures are those messages; released fixtures are never edited, only added.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -252,6 +253,78 @@ def test_installed_command_skips_the_orrery_module_and_refuses_its_queries(tmp_p
                     materialize(fixture, directory=directory, spool_path=tmp_path),
                     timeout=10,
                 )
+    finally:
+        process.close()
+    assert process.process.wait(timeout=20) == 0
+
+
+def drift_report_message(directory: Path) -> dict:
+    """Return a ``write_drift_report`` request as interface 0.21.0 sends it.
+
+    Only that release could send the request, and its recorded example was
+    removed with it, so the message is written out here.
+    """
+    contents = {
+        "drift_manifest": (
+            '{"release":"fixture-release","build":"fixture-build",'
+            '"model":"policyengine-uk","model_version":"2.50.0"}'
+        ),
+        "calibration_targets": '{"targets":[]}',
+    }
+    files = []
+    for role, text in contents.items():
+        local_path = directory / f"{role}.json"
+        local_path.write_text(text)
+        files.append(
+            {
+                "name": local_path.name,
+                "role": role,
+                "local_path": str(local_path),
+                "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "bytes": len(text.encode()),
+            }
+        )
+    return {
+        "protocol_version": 1,
+        "command": "write_drift_report",
+        "request_id": "fixture-request",
+        "repository": "policyengine/fixture-private",
+        "release": "fixture-release",
+        "build": "fixture-build",
+        "model": "policyengine-uk",
+        "model_version": "2.50.0",
+        "files": files,
+    }
+
+
+def test_installed_command_refuses_the_removed_drift_report_request(tmp_path):
+    """The emitter refuses interface 0.21.0's drift report and keeps serving.
+
+    That interface's call then returns its ``unavailable`` receipt, and the
+    build goes on handing over everything else.
+    """
+    directory = tmp_path / "inputs"
+    directory.mkdir()
+    (receipt_query,) = [
+        fixture
+        for fixture in fixtures_of("huggingface", "query")
+        if fixture.name == "huggingface-handover-receipt"
+    ]
+    process = start_emitter(
+        {"huggingface": configuration_of("huggingface", tmp_path)},
+        command=shutil.which(DEFAULT_COMMAND),
+    )
+    try:
+        with pytest.raises(LocalEmitterError):
+            process.transport.query(
+                "huggingface", drift_report_message(directory), timeout=10
+            )
+        answer = process.transport.query(
+            "huggingface",
+            materialize(receipt_query, directory=directory, spool_path=tmp_path),
+            timeout=10,
+        )
+        assert set(receipt_query.response_keys) <= set(answer)
     finally:
         process.close()
     assert process.process.wait(timeout=20) == 0
