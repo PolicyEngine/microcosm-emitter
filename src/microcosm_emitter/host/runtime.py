@@ -20,7 +20,7 @@ from microcosm_emitter.host.constants import (
     TICK_SECONDS,
 )
 from microcosm_emitter.host.contracts import JsonObject, ServiceModule
-from microcosm_emitter.host.errors import LocalServiceError
+from microcosm_emitter.host.errors import LocalServiceError, ModuleUnavailableError
 from microcosm_emitter.host.request_dispatch import (
     ModuleRequest,
     ModuleRequestDispatcher,
@@ -90,7 +90,7 @@ class ServiceRuntime:
         is the answer to a ``hello`` request.
         """
         self.socket_path = socket_path
-        # Returned to ``hello`` requests; the host does not interpret it.
+        # Finalize the module lists before accepting any hello requests.
         self.description = None if description is None else dict(description)
         if (module is None) == (modules is None):
             error_message = "Select one module or an explicit module mapping."
@@ -114,9 +114,11 @@ class ServiceRuntime:
         """Make ``run`` stop accepting connections and shut the modules down."""
         self._stop.set()
 
-    def run(self) -> None:
+    def run(self, *, skip_unavailable: bool = False) -> None:
         """Initialize the modules, serve the socket until stopped, then close them.
 
+        With ``skip_unavailable``, a module that raises ``ModuleUnavailableError``
+        during initialization is skipped if another module can serve.
         Shutdown gives the modules ``drain_seconds`` to finish accepted requests
         and close, then removes the socket file. Raises ``LocalServiceError``
         when a module's thread failed or shutdown timed out.
@@ -125,7 +127,7 @@ class ServiceRuntime:
         initialized: list[ServiceModule] = []
         bound = False
         try:
-            self._initialize_modules(initialized)
+            self._initialize_modules(initialized, skip_unavailable=skip_unavailable)
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
                 # The launcher owns a fresh private directory. Never unlink an
                 # existing socket which might belong to another running host.
@@ -144,11 +146,25 @@ class ServiceRuntime:
             )
             raise LocalServiceError(error_message) from self._worker_error
 
-    def _initialize_modules(self, initialized: list[ServiceModule]) -> None:
-        """Initialize each module, listing it in ``initialized`` first."""
-        for module in self.modules.values():
+    def _initialize_modules(
+        self, initialized: list[ServiceModule], *, skip_unavailable: bool
+    ) -> None:
+        """Close skipped modules here and leave all other cleanup to shutdown."""
+        for name, module in list(self.modules.items()):
             initialized.append(module)
-            module.initialize()
+            try:
+                module.initialize()
+            except ModuleUnavailableError:
+                if not skip_unavailable or len(self.modules) == 1:
+                    raise
+                initialized.pop()
+                del self.modules[name]
+                module.close(time.monotonic())
+                if self.description is not None:
+                    self.description["modules"] = sorted(self.modules)
+                    self.description["skipped_modules"] = sorted(
+                        [*self.description["skipped_modules"], name]
+                    )
 
     def _start_workers(self, workers: dict[str, threading.Thread]) -> None:
         """Start the request dispatcher, then each module's thread, into ``workers``."""

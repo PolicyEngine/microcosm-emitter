@@ -1,8 +1,12 @@
 """Telemetry lifecycle and delivery, independent of the local socket host."""
 
+from __future__ import annotations
+
 import math
+import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 
 from microcosm_emitter.core.auth import shared_session
 from microcosm_emitter.core.collector_origin import (
@@ -16,12 +20,13 @@ from microcosm_emitter.core.constants import (
     FAILURE_CLASS_UNEXPECTED_PROCESS_EXIT,
     MINIMUM_HEARTBEAT_SECONDS,
 )
-from microcosm_emitter.host.contracts import JsonObject, ModuleContext
+from microcosm_emitter.telemetry.constants import OWN_LEASE_UNAVAILABLE_MESSAGE
 from microcosm_emitter.telemetry.protocol import UNEXPECTED_PROCESS_EXIT_MESSAGE
 from microcosm_emitter.telemetry.requests import COMMAND_FAIL
 from microcosm_emitter.telemetry.service.clocks import SleepDetector, SystemClocks
 from microcosm_emitter.telemetry.service.collector import CollectorDelivery
 from microcosm_emitter.telemetry.service.environment import machine_environment
+from microcosm_emitter.telemetry.service.leases import OwnLeaseUnavailableError
 from microcosm_emitter.telemetry.service.lifecycle import (
     LifecycleState,
     heartbeat_event,
@@ -33,7 +38,10 @@ from microcosm_emitter.telemetry.service.readings import (
     reading_details,
 )
 from microcosm_emitter.telemetry.service.resources import ProcessTreeSampler
-from microcosm_emitter.telemetry.service.spool import EventSpool
+
+if TYPE_CHECKING:
+    from microcosm_emitter.host.contracts import JsonObject, ModuleContext
+    from microcosm_emitter.telemetry.service.spool import EventSpool
 
 
 class TelemetryModule:
@@ -76,10 +84,10 @@ class TelemetryModule:
         session = shared_session(
             self.context.services, configured_collector_origin(self.configuration)
         )
-        self.spool = EventSpool(self.configuration["spool_path"])
         try:
             self.delivery = CollectorDelivery(
-                self.spool,
+                self.configuration["spool_path"],
+                self.registration,
                 session=session,
                 # Empty settings count as unset, as configured_collector_origin
                 # treats them, so the delivery and the session agree.
@@ -90,6 +98,12 @@ class TelemetryModule:
                     self.configuration.get(COLLECTOR_ORIGIN_SETTING) or None
                 ),
             )
+        except OwnLeaseUnavailableError:
+            sys.stderr.write(OWN_LEASE_UNAVAILABLE_MESSAGE + "\n")
+            sys.stderr.flush()
+            raise
+        self.spool = self.delivery.spool
+        try:
             self.spool.register(self.registration)
             self.spool.append(
                 self.registration,
@@ -98,8 +112,9 @@ class TelemetryModule:
                 ),
                 resources=self.sampler.sample(),
             )
-        except Exception:
-            self.spool.close()
+        except BaseException:
+            delivery, self.delivery = self.delivery, None
+            delivery.close()
             raise
 
     def handle_message(self, message: JsonObject) -> None:
@@ -168,23 +183,17 @@ class TelemetryModule:
                 )
 
     def close(self, deadline: float) -> None:
-        """Deliver queued events until ``deadline``, then close the event queue.
-
-        ``deadline`` is a ``time.monotonic()`` value. Delivery stops earlier when
-        nothing is left to deliver or when this emitter cannot deliver anything.
-        """
+        """Drain only this build's run, then release the queue and lease."""
+        if self.delivery is None:
+            return
+        run = str(self.registration["run_id"]), str(self.registration["producer_id"])
         try:
-            if self.delivery is not None:
-                while time.monotonic() < deadline and self.spool.has_deliverable():
-                    if not self.delivery.flush_once():
-                        if self.delivery.waiting_for_credential:
-                            # Nothing more can be delivered from here.
-                            break
-                        time.sleep(
-                            min(
-                                DRAIN_RETRY_SECONDS, max(0, deadline - time.monotonic())
-                            )
-                        )
+            while time.monotonic() < deadline and self.spool.run_has_deliverable(*run):
+                if not self.delivery.flush_once(own_only=True):
+                    if self.delivery.waiting_for_credential:
+                        break
+                    time.sleep(
+                        min(DRAIN_RETRY_SECONDS, max(0, deadline - time.monotonic()))
+                    )
         finally:
-            if self.spool is not None:
-                self.spool.close()
+            self.delivery.close()

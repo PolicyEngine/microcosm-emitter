@@ -5,8 +5,10 @@ Shared authentication lives outside this component.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -39,14 +41,21 @@ from microcosm_emitter.core.constants import (
 )
 from microcosm_emitter.core.http_status import is_permanent_client_error
 from microcosm_emitter.telemetry.constants import (
+    LEASE_SWEEP_INTERVAL_SECONDS,
     LOCAL_ONLY_REJECTED_EVENTS,
+    ORPHAN_IDLE_SECONDS,
+    OWN_LEASE_TIMEOUT_SECONDS,
     REJECTED_EVENTS_MESSAGE,
 )
+from microcosm_emitter.telemetry.service.leases import (
+    OwnLeaseUnavailableError,
+    ProducerLeases,
+)
+from microcosm_emitter.telemetry.service.spool import EventSpool
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from microcosm_emitter.telemetry.service.spool import EventSpool
+    from pathlib import Path
 
 # Each print in this module that suppresses Ruff's T201 writes one of its
 # messages to standard error on purpose; none is leftover debugging output.
@@ -59,8 +68,12 @@ _UNUSABLE_GIVEN_TOKEN_REASONS: dict[SessionResult, str] = {
 }
 
 
-def _registration_key(registration: Mapping[str, Any]) -> str:
-    return f"{registration['run_id']}:{registration['producer_id']}"
+type Run = tuple[str, str]
+
+
+def _run(registration: Mapping[str, Any]) -> Run:
+    """Keep both identifiers intact, including any colons."""
+    return str(registration["run_id"]), str(registration["producer_id"])
 
 
 class CollectorDelivery:
@@ -68,13 +81,17 @@ class CollectorDelivery:
 
     def __init__(
         self,
-        spool: EventSpool,
+        spool: EventSpool | Path | str,
+        registration: Mapping[str, Any],
         *,
         development_collector_url: str | None = None,
         collector_origin: str | None = None,
         session: CollectorSession | None = None,
     ) -> None:
-        """Resolve the collector origin and hold the event queue and the session.
+        """Take the producer's lease before opening or writing to the queue.
+
+        A caller supplying an already open spool remains responsible for it.
+        A path lets the service take the lease even before startup pruning.
 
         Without ``session``, a ``CollectorSession`` for that origin is created.
         Raises ``ValueError`` when the origin settings are refused.
@@ -83,24 +100,49 @@ class CollectorDelivery:
             development_collector_url=development_collector_url,
             collector_origin=collector_origin,
         )
-        self.spool = spool
         self.session = session or CollectorSession(
             self.collector_url,
             post=_http_post,
             credential=huggingface_token,
         )
-        self._registered: set[str] = set()
+        self._registration = dict(registration)
+        self._own_run = _run(registration)
+        self._registered: set[Run] = set()
+        self._passed_over: dict[Run, str | None] = {}
+        self._credential: str | None = None
+        self._next_lease_sweep_at = 0.0
         self._warned_no_token = False
         self._warned_unreadable_login = False
         #: Set once the given collector token can no longer be used.
         self._given_token_unusable = False
-        #: The runs, as (run ID, producer ID), recorded as waiting for the
-        #: saved Hugging Face login to be readable; empty while it can be read.
-        self._waiting_for_login: set[tuple[str, str]] = set()
-        self._recorded_waiting: set[str] = set()
-        self._warned_denied: set[str] = set()
+        self._login_unreadable = False
+        self._waiting_for_login: set[Run] = set()
+        self._recorded_waiting: set[Run] = set()
+        self._warned_denied: set[Run] = set()
         self._next_attempt_at = 0.0
         self._retry_seconds = INITIAL_RETRY_SECONDS
+        path = spool.path if isinstance(spool, EventSpool) else spool
+        self._leases = ProducerLeases.beside(path)
+        with contextlib.ExitStack() as stack:
+            lease = self._leases.hold(
+                *self._own_run, timeout_seconds=OWN_LEASE_TIMEOUT_SECONDS
+            )
+            if lease is None and self._leases.supported:
+                # A failed attempt may itself leave a free file. Serving now
+                # would let another process adopt our live run.
+                raise OwnLeaseUnavailableError
+            if lease is not None:
+                stack.enter_context(lease)
+            self.spool = (
+                spool
+                if isinstance(spool, EventSpool)
+                else stack.enter_context(contextlib.closing(EventSpool(path)))
+            )
+            self._resources = stack.pop_all()
+
+    def close(self) -> None:
+        """Close any queue opened here and leave the producer's lease free."""
+        self._resources.close()
 
     @property
     def waiting_for_credential(self) -> bool:
@@ -109,26 +151,85 @@ class CollectorDelivery:
         That is so when the given collector token can no longer be used, or when
         the saved Hugging Face login could not be read at the last attempt.
         """
-        return self._given_token_unusable or bool(self._waiting_for_login)
+        return self._given_token_unusable or self._login_unreadable
 
-    def flush_once(self) -> bool:
-        """Attempt one delivery pass without waiting for retry deadlines."""
-        if time.monotonic() < self._next_attempt_at:
+    def flush_once(self, *, own_only: bool = False) -> bool:
+        """Attempt one pass, restricting shutdown to the current producer."""
+        now = time.monotonic()
+        if now < self._next_attempt_at:
             return False
+        if own_only:
+            return self._deliver(self._registration)
+        pending = self.spool.pending_runs()
+        runs = {_run(registration) for registration in pending}
+        self._refresh_passed_over(runs)
+        if now >= self._next_lease_sweep_at:
+            self._next_lease_sweep_at = now + LEASE_SWEEP_INTERVAL_SECONDS
+            with contextlib.suppress(OSError):
+                self._leases.sweep(runs | {self._own_run})
+
         made_progress = False
-        for registration in self.spool.pending_runs():
-            run_id = str(registration["run_id"])
-            registration_key = _registration_key(registration)
-            token = self._collector_token(registration)
-            if token is None:
+        for registration in pending:
+            claim = self._claim(_run(registration))
+            if claim is None:
                 continue
-            if registration_key not in self._registered and not self._register(
-                registration, token
-            ):
-                continue
-            if self._deliver_events(registration, run_id, token):
-                made_progress = True
+            with claim:
+                if self._deliver(registration):
+                    made_progress = True
         return made_progress
+
+    def _refresh_passed_over(self, runs: set[Run]) -> None:
+        """Skip even the claim while a previous denial still applies."""
+        if not self._passed_over:
+            return
+        try:
+            login = self.session.login_fingerprint()
+        except UnreadableLoginError:
+            # Let the normal delivery path record the wait under each lease.
+            self._passed_over.clear()
+            return
+        self._passed_over = {
+            run: refused
+            for run, refused in self._passed_over.items()
+            if run in runs and refused == login
+        }
+
+    def _claim(self, run: Run) -> contextlib.AbstractContextManager[object] | None:
+        """Only an exited producer's lease can be taken by another service."""
+        if run == self._own_run:
+            return contextlib.nullcontext()
+        if run in self._passed_over:
+            return None
+        if not self._leases.supported:
+            return contextlib.nullcontext() if self._idle(run) else None
+        # Failure to check a lease is no evidence of an exit.
+        with contextlib.suppress(OSError):
+            try:
+                return self._leases.try_acquire(*run, create=False)
+            except FileNotFoundError:
+                # A producer that predates leases may still be writing.
+                if self._idle(run):
+                    return self._leases.try_acquire(*run, create=True)
+        return None
+
+    def _idle(self, run: Run) -> bool:
+        updated = self.spool.last_updated(*run)
+        return updated is not None and datetime.now(UTC) - updated >= timedelta(
+            seconds=ORPHAN_IDLE_SECONDS
+        )
+
+    def _deliver(self, registration: Mapping[str, Any]) -> bool:
+        run = _run(registration)
+        # The producer may have finished delivery or gone local-only after
+        # we read the list. Check again under its lease, before registering.
+        if not self.spool.run_has_deliverable(*run):
+            return False
+        token = self._collector_token(registration)
+        if token is None:
+            return False
+        if run not in self._registered and not self._register(registration, token):
+            return False
+        return self._deliver_events(registration, run[0], token)
 
     def _deliver_events(
         self, registration: Mapping[str, Any], run_id: str, token: str
@@ -156,6 +257,7 @@ class CollectorDelivery:
             self._make_local_only(
                 registration,
                 LOCAL_ONLY_REJECTED_COLLECTOR_AUTHORIZATION,
+                caller_dependent=True,
             )
         elif is_permanent_client_error(status):
             self._make_local_only(
@@ -169,25 +271,35 @@ class CollectorDelivery:
 
     def _collector_token(self, registration: Mapping[str, Any]) -> str | None:
         try:
-            result, token = self.session.credential()
+            (result, token), self._credential = (
+                self.session.credential_with_fingerprint()
+            )
         except UnreadableLoginError as error:
             self._wait_for_readable_login(registration, error.error_type)
             return None
-        if self._waiting_for_login:
-            # The session raised until it could read the login, so it can now,
-            # whatever the exchange answered.
-            self._end_wait_for_readable_login()
+        self._login_unreadable = False
+        run = _run(registration)
+        if run in self._waiting_for_login:
+            # Clear even a registered run's wait on recovery, but only while
+            # holding its lease. Another service may now own a previous claim.
+            self.spool.record_pending_reason(*run, None)
+            self._waiting_for_login.remove(run)
         if result == "missing":
-            if not self._warned_no_token:
+            if run == self._own_run and not self._warned_no_token:
                 print(NO_CREDENTIAL_MESSAGE, file=sys.stderr, flush=True)  # noqa: T201
                 self._warned_no_token = True
-            self._make_local_only(registration, LOCAL_ONLY_MISSING_CREDENTIAL)
+            self._make_local_only(
+                registration, LOCAL_ONLY_MISSING_CREDENTIAL, caller_dependent=True
+            )
         elif result == "rejected":
-            self._make_local_only(registration, LOCAL_ONLY_REJECTED_CREDENTIAL)
+            self._make_local_only(
+                registration, LOCAL_ONLY_REJECTED_CREDENTIAL, caller_dependent=True
+            )
         elif result == "unsendable":
             self._make_local_only(
                 registration,
                 LOCAL_ONLY_REJECTED_CREDENTIAL,
+                caller_dependent=True,
                 message=UNSENDABLE_CREDENTIAL_MESSAGE,
             )
         elif result in _UNUSABLE_GIVEN_TOKEN_REASONS:
@@ -201,12 +313,11 @@ class CollectorDelivery:
     ) -> None:
         """Keep the run pending while the saved login cannot be read.
 
-        Pending, not local-only, which cannot be undone and would also apply
-        to every other pending run in the event queue file: the login exists
-        and can be repaired, and then this emitter or a later one delivers
-        the run. The login is read again after the backoff, as the exchange
-        is after an outage. The warning names only the error's type, once.
+        The login exists and can be repaired. Once it is readable this
+        emitter or a later one can deliver the run. Retry after the same
+        backoff as an outage. Warn only once, naming only the error type.
         """
+        self._login_unreadable = True
         if not self._warned_unreadable_login:
             print(  # noqa: T201
                 UNREADABLE_LOGIN_WAITING_MESSAGE.format(error_type=error_type),
@@ -214,36 +325,24 @@ class CollectorDelivery:
                 flush=True,
             )
             self._warned_unreadable_login = True
-        run = (str(registration["run_id"]), str(registration["producer_id"]))
+        run = _run(registration)
         if run not in self._waiting_for_login:
             self.spool.record_pending_reason(*run, PENDING_HUGGINGFACE_LOGIN_UNREADABLE)
             self._waiting_for_login.add(run)
         self._defer_retry()
-
-    def _end_wait_for_readable_login(self) -> None:
-        """Clear the pending reason of every run that waited for the saved login.
-
-        Runs are cleared whether they are registered or not, so that delivery
-        during shutdown retries as usual.
-        """
-        for run_id, producer_id in self._waiting_for_login:
-            self.spool.record_pending_reason(run_id, producer_id, None)
-        self._waiting_for_login.clear()
 
     def _keep_pending(self, registration: Mapping[str, Any], reason: str) -> None:
         """Leave the run for an emitter with a credential, saying why once."""
         if not self._given_token_unusable:
             print(GIVEN_TOKEN_UNUSABLE_MESSAGE, file=sys.stderr, flush=True)  # noqa: T201
             self._given_token_unusable = True
-        registration_key = _registration_key(registration)
-        if registration_key not in self._recorded_waiting:
-            self.spool.record_pending_reason(
-                str(registration["run_id"]), str(registration["producer_id"]), reason
-            )
-            self._recorded_waiting.add(registration_key)
+        run = _run(registration)
+        if run not in self._recorded_waiting:
+            self.spool.record_pending_reason(*run, reason)
+            self._recorded_waiting.add(run)
 
     def _register(self, registration: Mapping[str, Any], token: str) -> bool:
-        registration_key = _registration_key(registration)
+        run = _run(registration)
         try:
             status, _ = _http_post(
                 self.collector_url + RUN_REGISTRATION_PATH,
@@ -254,21 +353,22 @@ class CollectorDelivery:
             self._defer_retry()
             return False
         if status == HTTPStatus.CREATED:
-            self._registered.add(registration_key)
+            self._registered.add(run)
             self._retry_seconds = INITIAL_RETRY_SECONDS
             # A run left by an emitter whose given token became unusable, or
             # that could not read its saved login.
-            self.spool.record_pending_reason(
-                str(registration["run_id"]), str(registration["producer_id"]), None
-            )
+            self.spool.record_pending_reason(*run, None)
             return True
         if status == HTTPStatus.UNAUTHORIZED:
             self.session.invalidate()
-        elif status in {
-            HTTPStatus.FORBIDDEN,
-            HTTPStatus.CONFLICT,
-        } or is_permanent_client_error(status):
-            self._make_local_only(registration, LOCAL_ONLY_REJECTED_REGISTRATION)
+        elif is_permanent_client_error(status):
+            # A 403 can mean a different owner. A 409 describes the
+            # registration itself, as do the other settled client errors.
+            self._make_local_only(
+                registration,
+                LOCAL_ONLY_REJECTED_REGISTRATION,
+                caller_dependent=status == HTTPStatus.FORBIDDEN,
+            )
         else:
             self._defer_retry()
         return False
@@ -278,21 +378,23 @@ class CollectorDelivery:
         registration: Mapping[str, Any],
         reason: str,
         *,
+        caller_dependent: bool = False,
         message: str = REJECTED_CREDENTIAL_MESSAGE,
     ) -> None:
-        run_id = str(registration["run_id"])
-        producer_id = str(registration["producer_id"])
-        registration_key = _registration_key(registration)
-        self.spool.make_local_only(run_id, producer_id, reason)
-        if reason != LOCAL_ONLY_MISSING_CREDENTIAL:
-            self._warn_denied(registration_key, message)
+        run = _run(registration)
+        if caller_dependent and run != self._own_run:
+            self._passed_over[run] = self._credential
+            return
+        self.spool.make_local_only(*run, reason)
+        if run == self._own_run and reason != LOCAL_ONLY_MISSING_CREDENTIAL:
+            self._warn_denied(run, message)
 
     def _defer_retry(self) -> None:
         self._next_attempt_at = time.monotonic() + self._retry_seconds
         self._retry_seconds = min(MAX_RETRY_SECONDS, self._retry_seconds * 2)
 
-    def _warn_denied(self, registration_key: str, message: str) -> None:
-        if registration_key in self._warned_denied:
+    def _warn_denied(self, run: Run, message: str) -> None:
+        if run in self._warned_denied:
             return
         print(message, file=sys.stderr, flush=True)  # noqa: T201
-        self._warned_denied.add(registration_key)
+        self._warned_denied.add(run)

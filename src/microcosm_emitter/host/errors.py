@@ -11,6 +11,10 @@ class ModuleNotInstalledError(LocalServiceError):
     """No installed entry point provides the requested module."""
 
 
+class ModuleUnavailableError(LocalServiceError):
+    """A module cannot serve this build, even though its settings are valid."""
+
+
 StartupFailureReason = Literal[
     "readiness_timeout",
     "configuration_timeout",

@@ -8,6 +8,7 @@ and sends it only to the collector it was obtained from.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -442,6 +443,12 @@ class SessionCredential(NamedTuple):
         return f"SessionCredential(result={self.result!r})"
 
 
+def _fingerprint(login: str) -> str:
+    # A malformed environment variable can contain surrogate escapes. Let
+    # the exchange classify it as unsendable without raising here.
+    return hashlib.sha256(login.encode(errors="surrogatepass")).hexdigest()
+
+
 class CollectorSession:
     """One thread-safe short-lived credential shared by independent publishers.
 
@@ -492,7 +499,8 @@ class CollectorSession:
         self._destination = origin if destination is None else destination.rstrip("/")
         self._post = post or _http_post
         self._credential = credential or huggingface_token
-        self._session_token: tuple[str, float] | None = None
+        self._session_token: tuple[str, float, str] | None = None
+        self._refused: set[str] = set()
         self._lock = threading.Lock()
         self.given_token = given_collector_token(os.environ)
         if self.given_token is not None and self.given_token.origin != origin:
@@ -519,23 +527,64 @@ class CollectorSession:
         it expires. Raises ``UnreadableLoginError`` when the saved Hugging Face
         login cannot be read.
         """
+        return self.credential_with_fingerprint()[0]
+
+    def _cached_session(self) -> tuple[str, float, str] | None:
+        if (
+            self._session_token is not None
+            and self._session_token[1] > time.monotonic() + TOKEN_REFRESH_MARGIN_SECONDS
+        ):
+            return self._session_token
+        return None
+
+    def login_fingerprint(self) -> str | None:
+        """Identify the effective login without exchanging it.
+
+        A caller with only previously refused runs can notice a new login
+        even when it makes no collector requests.
+        """
         with self._lock:
             if self.given_token is not None:
-                return self._given_credential(self.given_token)
-            if (
-                self._session_token is not None
-                and self._session_token[1]
-                > time.monotonic() + TOKEN_REFRESH_MARGIN_SECONDS
-            ):
-                return SessionCredential("ok", self._session_token[0])
+                return None
+            if cached := self._cached_session():
+                return cached[2]
+            login = self._credential()
+            return _fingerprint(login) if login else None
+
+    def credential_with_fingerprint(self) -> tuple[SessionCredential, str | None]:
+        """Return the answer and the fingerprint of the login it represents.
+
+        Read both under the session lock. A cached session keeps its original
+        login even if the saved login changes. A given token cannot change
+        and has no Hugging Face login to fingerprint.
+        """
+        with self._lock:
+            if self.given_token is not None:
+                return self._given_credential(self.given_token), None
+            if cached := self._cached_session():
+                return SessionCredential("ok", cached[0]), cached[2]
+
+            login = self._credential()
+            if not login:
+                return SessionCredential("missing"), None
+            fingerprint = _fingerprint(login)
+            if fingerprint in self._refused:
+                return SessionCredential("rejected"), fingerprint
             exchange = exchange_huggingface_credential(
-                self.origin, self._credential(), scope=self.scope, post=self._post
+                self.origin, login, scope=self.scope, post=self._post
             )
             if isinstance(exchange, ExchangeFailure):
-                return SessionCredential(_FAILED_EXCHANGE_ANSWERS[exchange.result])
+                if exchange.result == "rejected" and self.scope in (
+                    None,
+                    TELEMETRY_SCOPE,
+                ):
+                    self._refused.add(fingerprint)
+                result = _FAILED_EXCHANGE_ANSWERS[exchange.result]
+                return SessionCredential(result), fingerprint
             lifetime = max(MINIMUM_TOKEN_LIFETIME_SECONDS, exchange.expires_in)
-            self._session_token = (exchange.access_token, time.monotonic() + lifetime)
-            return SessionCredential("ok", exchange.access_token)
+            expiry = time.monotonic() + lifetime
+            self._session_token = (exchange.access_token, expiry, fingerprint)
+            return SessionCredential("ok", exchange.access_token), fingerprint
 
     def _given_credential(self, given: GivenCollectorToken) -> SessionCredential:
         if self.scope not in (None, TELEMETRY_SCOPE):

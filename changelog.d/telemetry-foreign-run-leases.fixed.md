@@ -1,0 +1,1 @@
+Builds that share a telemetry queue now leave each other's active runs alone. A missing or refused Hugging Face login only turns off uploads for that build. If telemetry cannot lock its run, the build can still use the Hugging Face module.
