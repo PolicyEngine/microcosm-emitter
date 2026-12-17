@@ -7,6 +7,7 @@ from typing import Final
 RETENTION_DAYS: Final = 7
 MAX_QUEUED_BYTES: Final = 100 * 1024 * 1024
 BATCH_SIZE: Final = 100
+MAX_EVENTS_REQUEST_BYTES: Final = 1_048_576
 # The default destination: the collector's own hostname, which a load balancer
 # sends to the production Cloud Run service. It stays the same when that service
 # moves to another Google Cloud project and its Cloud Run address changes.

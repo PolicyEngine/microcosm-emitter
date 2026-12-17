@@ -19,8 +19,11 @@ PUBLIC_NAMES = {
     "microcosm_emitter.telemetry.constants": [
         "DEFAULT_HEARTBEAT_SECONDS",
         "LOCAL_ONLY_REJECTED_EVENTS",
+        "MISSING_REGISTERED_RUN_MESSAGE",
         "QUEUE_WARNING",
         "REJECTED_EVENTS_MESSAGE",
+        "REJECTED_REGISTRATION_MESSAGE",
+        "REJECTED_RUN_USER_MESSAGE",
         "SERVICE_START_WARNING",
         "TELEMETRY_MODULE",
     ],

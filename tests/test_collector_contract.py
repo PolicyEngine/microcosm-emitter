@@ -5,11 +5,21 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import closing
+from urllib.parse import urlsplit
 
 import pytest
 from sqlalchemy.engine import make_url
+from telemetry_events import COLLECTOR_BODY_LIMIT, largest_stage_event
 
+from microcosm_emitter.core import auth
+from microcosm_emitter.core.constants import (
+    BATCH_SIZE,
+    RUN_REGISTRATION_PATH,
+    TOKEN_EXCHANGE_PATH,
+)
 from microcosm_emitter.telemetry.client import LocalTelemetryEmitter, TelemetryRun
+from microcosm_emitter.telemetry.protocol import MAX_TELEMETRY_MESSAGE_CHARS
 from microcosm_emitter.telemetry.service import collector as delivery_module
 from microcosm_emitter.telemetry.service.collector import CollectorDelivery
 from microcosm_emitter.telemetry.service.spool import EventSpool
@@ -40,11 +50,16 @@ def live_collector():
 
     class FakeIdentityProvider:
         def authenticate(self, token, required_org):
-            assert token in {"hf_test_member", "hf_test_outsider"}
+            assert token in {
+                "hf_test_member",
+                "hf_test_other_member",
+                "hf_test_outsider",
+            }
+            other = token == "hf_test_other_member"
             return HuggingFacePrincipal(
-                user_id="test-user",
-                username="fixture",
-                organizations=(required_org,) if token == "hf_test_member" else (),
+                user_id="other-test-user" if other else "test-user",
+                username="other-fixture" if other else "fixture",
+                organizations=() if token == "hf_test_outsider" else (required_org,),
             )
 
     upgrade_database(database_url)
@@ -153,6 +168,141 @@ def test_rejected_identity_never_registers_or_uploads_run(
         assert not spool.has_deliverable()
     finally:
         spool.close()
+
+
+def _register_run(address, registration, credential):
+    status, body = delivery_module._http_post(
+        address + TOKEN_EXCHANGE_PATH, {}, credential
+    )
+    assert status == 200, body
+    token = body["access_token"]
+    status, body = delivery_module._http_post(
+        address + RUN_REGISTRATION_PATH, registration, token
+    )
+    assert status == 201, body
+    return token
+
+
+def _record_requests(monkeypatch):
+    real_post = delivery_module._http_post
+    sent = []
+
+    def record(url, payload, token):
+        status, body = real_post(url, payload, token)
+        sent.append((urlsplit(url).path, status, len(auth._request_body(payload))))
+        return status, body
+
+    monkeypatch.setattr(delivery_module, "_http_post", record)
+    return sent
+
+
+@pytest.mark.parametrize("status", [409, 422, 403])
+def test_a_refused_registration_warns_about_the_registration_not_the_credential(
+    tmp_path, monkeypatch, capsys, live_collector, status
+):
+    address, reader = live_collector
+    monkeypatch.setenv("HF_TOKEN", "hf_test_member")
+    run_id = uuid.uuid4().hex
+    # Lower-case country codes violate the registration schema. Otherwise
+    # seed a conflict with different metadata or a different run owner.
+    run = TelemetryRun(run_id, "uk" if status == 422 else "UK", "contract")
+    if status != 422:
+        seeded = TelemetryRun(run_id, "UK", "other" if status == 409 else "contract")
+        credential = "hf_test_other_member" if status == 403 else "hf_test_member"
+        _register_run(address, seeded.as_registration(), credential)
+
+    sent = _record_requests(monkeypatch)
+    registration = run.as_registration()
+    with closing(EventSpool(tmp_path / "events.sqlite3")) as spool:
+        spool.register(registration)
+        spool.append(registration, {"event_type": "run", "status": "started"})
+        delivery = CollectorDelivery(spool, development_collector_url=address)
+        assert not delivery.flush_once()
+        assert not delivery.flush_once()
+        assert spool.has_pending()
+        assert not spool.has_deliverable()
+    assert [(path, code) for path, code, _ in sent] == [
+        (TOKEN_EXCHANGE_PATH, 200),
+        (RUN_REGISTRATION_PATH, status),
+    ]
+    warning = capsys.readouterr().err
+    assert warning.count("local-only for this run") == 1
+    assert "registration" in warning
+    assert f"HTTP {status}" in warning
+    assert "organization member" not in warning
+    if status == 403:
+        assert "user is not authorized for this run" in warning
+    document = reader.get(f"/v1/runs/{run_id}")
+    if status == 422:
+        assert document.status_code == 404
+    else:
+        assert document.status_code == 200, document.text
+        assert document.json()["events"] == []
+
+
+def test_a_full_batch_of_the_largest_events_arrives_in_requests_the_collector_takes(
+    tmp_path, monkeypatch, capsys, live_collector
+):
+    address, reader = live_collector
+    monkeypatch.setenv("HF_TOKEN", "hf_test_member")
+    run = TelemetryRun(uuid.uuid4().hex, "UK", "contract")
+    registration = run.as_registration()
+    sent = _record_requests(monkeypatch)
+    with closing(EventSpool(tmp_path / "events.sqlite3")) as spool:
+        spool.register(registration)
+        queued = spool.append_many(
+            registration, [largest_stage_event("\U0001f600")] * BATCH_SIZE
+        )
+        assert len(auth._request_body({"events": queued})) > COLLECTOR_BODY_LIMIT
+        delivery = CollectorDelivery(spool, development_collector_url=address)
+        assert delivery.flush_once()
+        assert delivery.flush_once()
+        assert not spool.has_pending()
+    requests = [
+        (status, size) for path, status, size in sent if path.endswith("/events")
+    ]
+    assert [status for status, _ in requests] == [202, 202]
+    assert all(size <= COLLECTOR_BODY_LIMIT for _, size in requests)
+    assert "local-only" not in capsys.readouterr().err
+    document = reader.get(f"/v1/runs/{run.run_id}")
+    assert document.status_code == 200, document.text
+    assert [entry["event_id"] for entry in document.json()["events"]] == [
+        event["event_id"] for event in queued
+    ]
+
+
+def test_the_collector_takes_a_request_body_of_exactly_the_limit(
+    tmp_path, live_collector
+):
+    address, reader = live_collector
+    run = TelemetryRun(uuid.uuid4().hex, "UK", "contract")
+    registration = run.as_registration()
+    token = _register_run(address, registration, "hf_test_member")
+    event = {**largest_stage_event("m"), "message": ""}
+    with closing(EventSpool(tmp_path / "events.sqlite3")) as spool:
+        spool.register(registration)
+        events = spool.append_many(registration, [event] * BATCH_SIZE)
+
+    # Fill the body without exceeding any event's own limits. An escaped
+    # emoji costs twelve bytes and an ASCII character costs one.
+    payload = {"events": events}
+    spare = COLLECTOR_BODY_LIMIT - len(auth._request_body(payload))
+    emoji, ascii_chars = divmod(spare, 12)
+    for entry in events:
+        count = min(emoji, MAX_TELEMETRY_MESSAGE_CHARS)
+        entry["message"] = "\U0001f600" * count
+        emoji -= count
+    assert not events[-1]["message"]
+    events[-1]["message"] = "x" * ascii_chars
+    assert len(auth._request_body(payload)) == COLLECTOR_BODY_LIMIT
+    url = f"{address}/v1/runs/{run.run_id}/events"
+    status, body = delivery_module._http_post(url, payload, token)
+    assert (status, body) == (202, {"accepted": len(events), "duplicates": 0})
+    document = reader.get(f"/v1/runs/{run.run_id}")
+    assert document.status_code == 200, document.text
+    assert [entry["event_id"] for entry in document.json()["events"]] == [
+        event["event_id"] for event in events
+    ]
 
 
 def test_lost_ack_retries_same_event_after_restart_without_duplicates(
