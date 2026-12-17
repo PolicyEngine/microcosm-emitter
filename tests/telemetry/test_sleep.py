@@ -126,7 +126,7 @@ def module(tmp_path):
         ModuleContext(os.getpid()),
     )
     module.initialize()
-    module.delivery = Mock()
+    module.delivery.flush_once = Mock()
     yield module
     module.close(time.monotonic())
 
