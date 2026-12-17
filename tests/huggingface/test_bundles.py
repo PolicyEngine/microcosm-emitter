@@ -10,10 +10,13 @@ from fake_hugging_face import (
     FakeHubHTTPError,
     FakeHuggingFaceApi,
 )
+from sqlalchemy.orm import Session
 
+from microcosm_emitter.core.handover_models import HandoverJob
 from microcosm_emitter.host.contracts import ModuleContext
 from microcosm_emitter.huggingface.service import requests as request_module
 from microcosm_emitter.huggingface.service.module import HuggingFaceModule
+from microcosm_emitter.huggingface.service.queue import HandoverQueue
 from microcosm_emitter_interface.bundles import BundleFile, StageDatasetBundle
 
 DATASET = b"synthetic h5 bytes"
@@ -559,3 +562,86 @@ def test_an_already_staged_bundle_waits_for_the_commit_that_added_its_folder(
     cycle(controls)
     receipt = receipt_of(controls, again.handover_id())
     assert (receipt["status"], receipt["revision"]) == ("already_staged", staged.oid)
+
+
+def leave_a_drift_report_job(database_path, *, created_at):
+    """Queue a drift report as emitter 0.21.0 did; return its hand-over's receipt.
+
+    The kind, request and receipt are written out here, since no later emitter
+    defines them.
+    """
+    manifest = (
+        b'{"release":"fixture-release","build":"fixture-build",'
+        b'"model":"policyengine-uk","model_version":"2.50.0"}'
+    )
+    report = {
+        "repository": PRIVATE_REPOSITORY,
+        "release": "fixture-release",
+        "build": "fixture-build",
+        "model": "policyengine-uk",
+        "model_version": "2.50.0",
+    }
+    queue = HandoverQueue(database_path)
+    try:
+        return queue.enqueue_job(
+            handover_id="drift-report-handover",
+            kind="drift_report",
+            target=PRIVATE_REPOSITORY,
+            request={
+                "protocol_version": 1,
+                "command": "write_drift_report",
+                "request_id": "fixture-request",
+                **report,
+                "files": [
+                    {
+                        "name": "drift_manifest.json",
+                        "role": "drift_manifest",
+                        "local_path": "/fixture/drift_manifest.json",
+                        "sha256": hashlib.sha256(manifest).hexdigest(),
+                        "bytes": len(manifest),
+                    }
+                ],
+            },
+            receipt={
+                "handover_id": "drift-report-handover",
+                "status": "pending",
+                "error_code": None,
+                "message": None,
+                "commit": None,
+                **report,
+                "folder": (
+                    "drift/fixture-release/fixture-build/policyengine-uk_2.50.0"
+                ),
+                "attempts": 0,
+            },
+            now=created_at,
+            files={"drift_manifest.json": manifest},
+        )
+    finally:
+        queue.close()
+
+
+def test_a_drift_report_job_of_an_earlier_version_is_never_delivered(request, tmp_path):
+    """Emitter 0.21.0 queued drift reports; later versions leave them alone.
+
+    The job is older than the bundle for the same repository and due first,
+    and neither delays that bundle nor expires.
+    """
+    receipt = leave_a_drift_report_job(
+        tmp_path / "events.handovers.sqlite3", created_at=999_999.0
+    )
+    # The module opens the database that 0.21.0 left behind.
+    controls = request.getfixturevalue("hugging_face_module")
+    bundle, _, _ = stage_bundle(controls)
+    cycle(controls)
+    assert receipt_of(controls, bundle.handover_id())["status"] == "uploaded"
+    for seconds in (10, 3_600, 3_600):
+        controls.clock.advance(seconds)
+        cycle(controls)
+
+    assert receipt_of(controls, receipt["handover_id"]) == receipt
+    with Session(controls.module.queue._engine) as session:
+        job = session.get(HandoverJob, (receipt["handover_id"], "huggingface"))
+        assert (job.kind, job.status, job.attempts) == ("drift_report", "pending", 0)
+    (commit,) = private_commits(controls)
+    assert all(path.startswith("staged/uk-run-1/") for path in commit.added)

@@ -7,7 +7,7 @@ import pytest
 from fake_hugging_face import STAGING_REPOSITORY
 
 from microcosm_emitter_interface.client import EmitterClient
-from microcosm_emitter_interface.identifiers import SAFE_IDENTIFIER
+from microcosm_emitter_interface.identifiers import SAFE_IDENTIFIER, repository_prefix
 from microcosm_emitter_interface.staging import (
     HuggingFaceSettings,
     RunFile,
@@ -81,6 +81,13 @@ def test_requests_that_could_leave_the_run_folder_cannot_be_built(
 ):
     with pytest.raises(ValueError, match=re.escape(message)):
         build_request(tmp_path / "progress.json")
+
+
+def test_staging_may_write_under_a_top_level_drift_folder():
+    """Only ``releases`` is reserved; 0.21.0 reserved ``drift`` too."""
+    assert repository_prefix("drift/fixture-run") == "drift/fixture-run"
+    with pytest.raises(ValueError, match=r"^prefix may not start with 'releases'\.$"):
+        repository_prefix("releases/fixture")
 
 
 def test_the_hand_over_database_is_named_next_to_the_spool_database(tmp_path):

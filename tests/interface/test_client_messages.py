@@ -1,15 +1,16 @@
 """Each typed call sends exactly the message its protocol fixture records."""
 
 import dataclasses
+import importlib.util
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import microcosm_emitter_interface
 from microcosm_emitter_interface.bundles import BundleFile, StageDatasetBundle
 from microcosm_emitter_interface.client import EmitterClient
-from microcosm_emitter_interface.drift import DriftFile, WriteDriftReport
 from microcosm_emitter_interface.launcher import EmitterProcess
 from microcosm_emitter_interface.orrery import OrrerySettings
 from microcosm_emitter_interface.protocol_fixtures import (
@@ -64,30 +65,6 @@ def fixture_publication(
         **described,
         files=tuple(
             ReleaseFile(
-                name=entry["name"],
-                role=entry["role"],
-                local_path=Path(entry["local_path"]),
-                sha256=entry["sha256"],
-                bytes=entry["bytes"],
-            )
-            for entry in recorded["files"]
-        ),
-    )
-
-
-def fixture_drift_report(directory: Path) -> WriteDriftReport:
-    """Return the drift report recorded in huggingface-write-drift-report.json."""
-    fixture = fixtures_by_name()["huggingface-write-drift-report"]
-    recorded = materialize(fixture, directory=directory, spool_path=Path("unused"))
-    return WriteDriftReport(
-        repository=FIXTURE_PRIVATE_REPOSITORY,
-        release="fixture-release",
-        build="fixture-build",
-        model="policyengine-uk",
-        model_version="2.50.0",
-        request_id="fixture-request",
-        files=tuple(
-            DriftFile(
                 name=entry["name"],
                 role=entry["role"],
                 local_path=Path(entry["local_path"]),
@@ -391,9 +368,6 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
     "huggingface-withdraw-build-with-collector": lambda client, directory: (
         client.withdraw_build(described_record_change(WithdrawBuild), wait_seconds=0)
     ),
-    "huggingface-write-drift-report": lambda client, directory: (
-        client.write_drift_report(fixture_drift_report(directory), wait_seconds=0)
-    ),
     "huggingface-read-back-run-files": lambda client, directory: (
         client.read_back_run_files(
             FIXTURE_STAGING_REPOSITORY, "fixture-run", wait_seconds=0
@@ -460,6 +434,16 @@ def test_module_settings_produce_the_recorded_configuration(tmp_path, name):
     assert CONFIGURED_BY[name](spool_path) == materialize(
         fixture, directory=tmp_path, spool_path=spool_path
     )
+
+
+def test_the_interface_has_no_drift_report_request():
+    """Only interface 0.21.0 could ask for a drift report; nothing called it."""
+    client_calls = {"write_drift_report", "drift_report_receipt"}
+    request_types = {"WriteDriftReport", "DriftFile"}
+    assert client_calls.isdisjoint(dir(EmitterClient))
+    assert request_types.isdisjoint(microcosm_emitter_interface.__all__)
+    assert request_types.isdisjoint(dir(microcosm_emitter_interface))
+    assert importlib.util.find_spec("microcosm_emitter_interface.drift") is None
 
 
 def test_calls_for_a_module_the_emitter_did_not_load_are_not_sent(tmp_path):
