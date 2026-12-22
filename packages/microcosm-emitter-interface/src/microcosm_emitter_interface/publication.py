@@ -312,13 +312,14 @@ class PromoteBuild:
     The release writer refuses the promotion when that file is not in the
     build's folder (``VERIFICATION_REPORT_MISSING``) or its bytes have another
     SHA-256 (``VERIFICATION_REPORT_DIFFERS``), also when the build is
-    already current; it reads nothing else of the report. ``forced_reason`` says why the promotion goes ahead although
-    promotion checks did not pass, for example for a rollback to a build
-    without a report. Either, both or neither may be given. The release
-    writer writes the report's path and SHA-256, and the reason, into the
-    description of the promotion's commit, whose title stays as without
-    them; when the build is already current, nothing is written. A release
-    repository may be public, and so is the reason in it.
+    already current; it reads nothing else of the report. ``forced_reason``
+    says why the promotion goes ahead although promotion checks did not
+    pass, for example for a rollback to a build without a report. Either,
+    both or neither may be given. The release writer writes the report's
+    path and SHA-256, and the reason, into the description of the
+    promotion's commit, whose title stays as without them; when the build is
+    already current, nothing is written. A release repository may be
+    public, and so is the reason in it.
     """
 
     repository: str
