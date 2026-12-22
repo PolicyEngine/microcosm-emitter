@@ -235,3 +235,21 @@ def test_bundles_with_two_reports_or_a_renamed_report_cannot_be_built(
             run_id="uk-run-1",
             files=(*minimal_bundle(tmp_path), *reports),
         )
+
+
+def test_a_bundle_file_named_as_the_report_must_have_the_report_role(tmp_path):
+    """The promotion check finds the report by its name alone."""
+    other_role = bundle_file(
+        tmp_path, "verification_report.json", "demographics", REPORT
+    )
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "A bundle's verification_report.json has the role verification_report."
+        ),
+    ):
+        StageDatasetBundle(
+            repository=PRIVATE_REPOSITORY,
+            run_id="uk-run-1",
+            files=(*minimal_bundle(tmp_path), other_role),
+        )

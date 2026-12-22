@@ -315,6 +315,20 @@ def test_publications_with_two_reports_or_a_renamed_report_cannot_be_built(
         publication(tmp_path, files=(*build_files(tmp_path), *reports))
 
 
+def test_a_build_file_named_as_the_report_must_have_the_report_role(tmp_path):
+    """The promotion check finds the report by its name alone."""
+    other_role = release_file(
+        tmp_path, "verification_report.json", "demographics", REPORT
+    )
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "A build's verification_report.json has the role verification_report."
+        ),
+    ):
+        publication(tmp_path, files=(*build_files(tmp_path), other_role))
+
+
 def test_a_promotion_without_report_or_reason_keeps_its_message_and_hand_over_id():
     (fixture,) = [
         fixture
