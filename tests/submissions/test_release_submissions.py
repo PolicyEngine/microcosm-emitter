@@ -807,3 +807,61 @@ def test_a_publication_made_current_without_its_kept_releases_json_reports_it(
         ("calibration-diagnostics", "awaiting_final_status", None),
         ("releases-record", "failed", "RELEASES_RECORD_MISSING"),
     ]
+
+
+def test_an_earlier_release_leaves_the_collector_row_of_a_publication_made_current(
+    submitting_module,
+):
+    """Emitter releases before this one claim only ``collector_submission`` rows.
+
+    Sharing the hand-over database, such a release could otherwise settle the
+    row before its Hugging Face row exists, or without the ``releases-record``.
+    """
+    controls = submitting_module
+    made_current = publication(controls, make_current=True)
+    hand_over(controls, made_current)
+    not_current = publication(controls, request_id="release-request-2")
+    hand_over(controls, not_current)
+
+    claimed = controls.module.queue.claim_job(
+        controls.module.collector_delivery.target,
+        now=controls.clock(),
+        lease_seconds=120,
+        destination="collector",
+        kinds=["collector_submission"],
+    )
+
+    assert claimed is not None
+    assert claimed.handover_id == handover_id_of(not_current)
+
+
+def test_a_repeat_of_a_build_made_current_by_a_later_promotion_reports_no_failure(
+    submitting_module,
+):
+    """The commit that added the build's folder did not make it current."""
+    controls = submitting_module
+    hand_over(controls, publication(controls))
+    cycle(controls)
+    controls.module.query(
+        {
+            "protocol_version": 1,
+            "command": "promote_build",
+            "request_id": "promotion-1",
+            "repository": PRIVATE_REPOSITORY,
+            "release": RELEASE,
+            "build": BUILD,
+        }
+    )
+    cycle(controls)
+    repeat = publication(controls, request_id="release-request-2", make_current=True)
+    hand_over(controls, repeat)
+
+    cycle(controls)
+
+    landed = release_receipt(controls, repeat)
+    assert (landed["status"], landed["current"]) == ("published", BUILD)
+    receipt = collector_receipt(controls, repeat)
+    assert receipt["status"] == "awaiting_final_status"
+    assert [entry["kind"] for entry in receipt["submissions"]] == [
+        "calibration-diagnostics"
+    ]
