@@ -31,7 +31,15 @@ STAGING_REQUEST_TIMEOUT_SECONDS: Final = 5.0
 READ_BACK_TIMEOUT_SECONDS: Final = 60.0
 #: Statuses after which a queued hand-over never changes.
 SETTLED_STATUSES: Final = frozenset(
-    {"uploaded", "already_staged", "failed", "published", "refused"}
+    {
+        "uploaded",
+        "already_staged",
+        "failed",
+        "published",
+        "refused",
+        "deleted",
+        "already_absent",
+    }
 )
 STARTUP_TIMEOUT_SECONDS: Final = 15.0
 STARTUP_POLL_SECONDS: Final = 0.02

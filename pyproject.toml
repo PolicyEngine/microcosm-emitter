@@ -1,6 +1,6 @@
 [project]
 name = "microcosm-emitter"
-version = "0.22.0"
+version = "0.24.0"
 description = "Local emitter process host with required build telemetry support"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -11,7 +11,7 @@ dependencies = [
     "huggingface-hub>=0.20,<2",
     "psutil>=6,<8",
     "httpx>=0.27,<1",
-    "microcosm-emitter-interface==0.22.0",
+    "microcosm-emitter-interface==0.24.0",
 ]
 
 [project.urls]
@@ -152,8 +152,9 @@ known-first-party = ["microcosm_emitter", "microcosm_emitter_interface"]
 # level (TID253 enforces it; TYPE_CHECKING imports are fine), as in the
 # simulation API and the Public API. The telemetry and Hugging Face entry
 # points (the service packages) import their module's implementation only when
-# create_module runs, the Hub client's HfApi and CommitOperationAdd are
-# imported only by the functions in huggingface/service/hub.py that build them,
+# create_module runs, the Hub client's HfApi, CommitOperationAdd and
+# CommitOperationDelete are imported only by the functions in
+# huggingface/service/hub.py that build them,
 # and the CLI imports the host's entry point only for `microcosm-emitter host`,
 # the event queue file reader only for `microcosm-emitter status`, the
 # backfill module only for `microcosm-emitter backfill-orrery`, and the queued
@@ -164,6 +165,7 @@ known-first-party = ["microcosm_emitter", "microcosm_emitter_interface"]
 # module belongs here only if no application module imports it at module level.
 banned-module-level-imports = [
     "huggingface_hub.CommitOperationAdd",
+    "huggingface_hub.CommitOperationDelete",
     "huggingface_hub.HfApi",
     "microcosm_emitter.host.__main__",
     "microcosm_emitter.huggingface.service.module",

@@ -153,18 +153,23 @@ class DatasetRepository:
         *,
         message: str,
         parent_commit: str | None = None,
+        description: str | None = None,
     ) -> str:
         """Write several files in one commit and return the new revision.
 
         Pinning ``parent_commit`` makes a concurrent write fail with a
         conflict (see ``is_parent_conflict``) instead of interleaving.
+        ``description`` becomes the commit's description, below its title
+        ``message``; the Hub is sent one only when it is given.
         """
+        described = {} if description is None else {"commit_description": description}
         info = self.api.create_commit(
             repo_id=self.repo_id,
             operations=list(operations),
             commit_message=message,
             repo_type="dataset",
             parent_commit=parent_commit,
+            **described,
         )
         oid = (
             info.get("oid") if isinstance(info, Mapping) else getattr(info, "oid", None)
@@ -173,6 +178,21 @@ class DatasetRepository:
             error_message = "The Hub commit reported no revision."
             raise RuntimeError(error_message)
         return oid.strip()
+
+    def delete_folder(self, path: str, *, message: str, parent_commit: str) -> str:
+        """Delete every file under the folder ``path`` in one commit.
+
+        The commit is pinned to ``parent_commit``, so a concurrent write fails
+        with a conflict (see ``is_parent_conflict``). Returns the new
+        revision. The files stay in the repository's history and storage.
+        """
+        from huggingface_hub import CommitOperationDelete
+
+        return self.commit(
+            [CommitOperationDelete(path_in_repo=f"{path}/", is_folder=True)],
+            message=message,
+            parent_commit=parent_commit,
+        )
 
     def download(self, path_in_repo: str, *, revision: str | None = None) -> bytes:
         """Download ``path_in_repo`` at ``revision`` and return its bytes.

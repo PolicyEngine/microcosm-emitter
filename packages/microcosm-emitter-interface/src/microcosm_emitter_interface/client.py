@@ -20,9 +20,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from microcosm_emitter_interface.bundles import (
     DatasetBundleReceipt,
+    DeleteStagedBundle,
     StageDatasetBundle,
+    StagedBundleDeletionReceipt,
     WriteAccess,
     unavailable_bundle_receipt,
+    unavailable_deletion_receipt,
     unavailable_write_access,
 )
 from microcosm_emitter_interface.identifiers import repository_identifier
@@ -537,6 +540,43 @@ class EmitterClient:
         """Return a bundle hand-over's latest receipt, or None without an answer."""
         return cast("DatasetBundleReceipt | None", self._handover_receipt(handover_id))
 
+    def delete_staged_bundle(
+        self, request: DeleteStagedBundle, *, wait_seconds: float = 0
+    ) -> StagedBundleDeletionReceipt:
+        """Queue the deletion of a staged bundle's folder; optionally wait for it.
+
+        Returns once the deletion is durably queued (``pending``), refused,
+        or after it settles if that happens within ``wait_seconds``. Without
+        the ``huggingface`` module, or from an emitter released before
+        deletions, which refuses the command, the receipt is ``unavailable``
+        and nothing is deleted. An ``unavailable`` receipt after a timeout can
+        follow a deletion the emitter still queued, so read
+        ``staged_bundle_deletion_receipt`` with its ``handover_id`` before
+        treating the folder as present. A deletion is a commit only: the
+        bundle's files stay in the repository's history and in its storage.
+        """
+        response = self._query(
+            HUGGING_FACE_MODULE,
+            request.message,
+            kind="deletion",
+            timeout=STAGING_REQUEST_TIMEOUT_SECONDS,
+        )
+        value = None if response is None else response.get("receipt")
+        if not isinstance(value, dict):
+            return unavailable_deletion_receipt(request)
+        return cast(
+            "StagedBundleDeletionReceipt",
+            self._wait_until_settled(value, wait_seconds),
+        )
+
+    def staged_bundle_deletion_receipt(
+        self, handover_id: str
+    ) -> StagedBundleDeletionReceipt | None:
+        """Return a deletion's latest receipt, or None without an answer."""
+        return cast(
+            "StagedBundleDeletionReceipt | None", self._handover_receipt(handover_id)
+        )
+
     def collector_submission_receipt(
         self, handover_id: str
     ) -> CollectorSubmissionReceipt | None:
@@ -552,9 +592,9 @@ class EmitterClient:
         sent (the codes are listed on ``CollectorSubmissionReceipt``),
         including collector settings the emitter refused
         (``COLLECTOR_SETTINGS_REFUSED``). ``None`` when collector submissions
-        are off, the hand-over described no build or (for a bundle or
-        publication) named no file the collector takes, or no emitter
-        answered.
+        are off, the hand-over described no build or (for a bundle, or a
+        publication that did not ask to make its build current) named no file
+        the collector takes, or no emitter answered.
         """
         response = self._query(
             HUGGING_FACE_MODULE,

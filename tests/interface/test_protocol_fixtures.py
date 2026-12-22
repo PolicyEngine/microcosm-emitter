@@ -57,11 +57,26 @@ RELEASED_FIXTURE_DIGESTS = {
     "protocol-v1/huggingface-withdraw-build-with-collector.json": (
         "c2146e3ed93634f24a5db6e2b4cf4184a9a03f684da76a673f484e42630ee405"
     ),
+    "protocol-v1/huggingface-promote-build-with-report.json": (
+        "ac7b0a1e56e07d4afe04e44211c5b0ef9641e7e80bb80f8b4012653d3b2c9640"
+    ),
+    "protocol-v1/huggingface-promote-build-forced.json": (
+        "a120f4ea418dad4b8498578735b6c6af75790d7ed3c63606a8e0d1e8a8f8212a"
+    ),
+    "protocol-v1/huggingface-publish-release-with-report.json": (
+        "3bbbee5aed8dbc061d56836e8dceabf785987f607e37a5b1673ce2c0f4b9b362"
+    ),
+    "protocol-v1/huggingface-stage-dataset-bundle-with-report.json": (
+        "c00abde9ee885866e52d2df260dff4d3432462a02a667e915e27060d689594ed"
+    ),
     "protocol-v1/huggingface-collector-submission-receipt.json": (
         "b78d274efc46d60d9b3bd02033f87807967434cc1cf4511998702bbad936bcdb"
     ),
     "protocol-v1/huggingface-check-write-access.json": (
         "750b7eb8c7c9ea4112bb60560522d3b1591c6c9838239a5a54d72f90c095a631"
+    ),
+    "protocol-v1/huggingface-delete-staged-bundle.json": (
+        "f1473e1020ebe004d430a6ab6576a82cf051316d1f852fa5c1c76894bb3db8c5"
     ),
     "protocol-v1/huggingface-handover-receipt.json": (
         "e3d6735361da9326ce9c1aeb893d1c644a749e574ded8c1f2f2071f12e00ca09"

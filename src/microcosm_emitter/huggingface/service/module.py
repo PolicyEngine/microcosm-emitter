@@ -5,9 +5,9 @@ answers with its receipt. Commits happen on worker threads:
 
 - staging run-file commits, and the commit at shutdown, on the host's worker
   thread (``tick`` and ``close``);
-- dataset bundle uploads and release changes, which can take minutes, each
-  on the module's own ``DeliveryWorker``, so they never delay those (see
-  ``workers``).
+- dataset bundle uploads (and deletions of staged bundles, on the same
+  worker) and release changes, which can take minutes, each on the module's
+  own ``DeliveryWorker``, so they never delay those (see ``workers``).
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import getpass
 import os
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,10 +25,16 @@ from microcosm_emitter.core.collector_origin import (
     configured_collector_origin,
 )
 from microcosm_emitter.host.constants import TICK_SECONDS
+from microcosm_emitter.huggingface.service.deletions import (
+    BUNDLE_HAND_OVER_PENDING,
+    deletion_receipt,
+)
 from microcosm_emitter.huggingface.service.delivery import (
     CREDENTIAL_MISSING,
     DATASET_BUNDLE,
+    RELEASE_CHANGE_KINDS,
     HuggingFaceDelivery,
+    release_change_kind,
 )
 from microcosm_emitter.huggingface.service.hub import (
     DatasetRepository,
@@ -42,6 +49,7 @@ from microcosm_emitter.huggingface.service.releases import (
 from microcosm_emitter.huggingface.service.requests import (
     RequestRefusedError,
     copy_publication_files,
+    parse_delete_staged_bundle,
     parse_release_change,
     parse_stage_dataset_bundle,
     parse_stage_run_files,
@@ -63,7 +71,9 @@ from microcosm_emitter.submissions.delivery import (
 from microcosm_emitter.submissions.planning import (
     submitted_file_names,
     wants_collector_submission,
+    wants_releases_record,
 )
+from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
 from microcosm_emitter_interface.identifiers import repository_identifier
 from microcosm_emitter_interface.publication import RELEASE_CHANGE, PublishRelease
 
@@ -71,6 +81,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from microcosm_emitter.host.contracts import JsonObject, ModuleContext
+    from microcosm_emitter_interface.bundles import DeleteStagedBundle
 
 #: A read-back of a run with no file this emitter committed: nothing to compare.
 NO_COMMITTED_FILES = "NO_COMMITTED_FILES"
@@ -219,15 +230,16 @@ class HuggingFaceModule:
     ) -> dict[str, DeliveryWorker]:
         """One worker per kind of upload that can take minutes.
 
-        Collector submissions get their own: a slow or stalled submission
-        never delays a Hugging Face commit, the commit at shutdown or a
-        read-back.
+        Deletions of staged bundles go on the bundle worker. Collector
+        submissions get their own: a slow or stalled submission never delays
+        a Hugging Face commit, the commit at shutdown or a read-back.
         """
         workers = {
             DATASET_BUNDLE: DeliveryWorker(
                 "dataset-bundles",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({DATASET_BUNDLE}), stop_requested=stop_requested
+                    frozenset({DATASET_BUNDLE, STAGED_BUNDLE_DELETION}),
+                    stop_requested=stop_requested,
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,
@@ -237,7 +249,7 @@ class HuggingFaceModule:
             RELEASE_CHANGE: DeliveryWorker(
                 "release-changes",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({RELEASE_CHANGE}), stop_requested=stop_requested
+                    RELEASE_CHANGE_KINDS, stop_requested=stop_requested
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,
@@ -313,6 +325,7 @@ class HuggingFaceModule:
             "run_files_receipt": ("receipt", self._run_files_receipt),
             "read_back_run_files": ("read_back", self._read_back_run_files),
             "stage_dataset_bundle": ("receipt", self._stage_dataset_bundle),
+            "delete_staged_bundle": ("receipt", self._delete_staged_bundle),
             "handover_receipt": ("receipt", self._handover_receipt),
             "collector_submission_receipt": (
                 "receipt",
@@ -379,6 +392,60 @@ class HuggingFaceModule:
             )
         return receipt
 
+    def _delete_staged_bundle(self, message: JsonObject) -> dict[str, Any]:
+        """Queue the deletion of a staged bundle's folder, or refuse it.
+
+        A new deletion is refused while a bundle hand-over for the same
+        folder is pending on this machine; a deletion already queued returns
+        its receipt. Nothing goes to the collector.
+        """
+        if self.queue is None:
+            raise AssertionError
+        try:
+            hand_over = parse_delete_staged_bundle(message)
+        except RequestRefusedError as refusal:
+            repository = message.get("repository")
+            return deletion_receipt(
+                "refused",
+                error_code=refusal.code,
+                repository=repository if isinstance(repository, str) else "",
+            )
+        deletion = hand_over.deletion
+        receipt = deletion_receipt(
+            "pending",
+            handover_id=hand_over.handover_id,
+            repository=deletion.repository,
+            folder=deletion.folder,
+        )
+        if self.queue.job_receipt(
+            hand_over.handover_id
+        ) is None and self._bundle_hand_over_pending(deletion):
+            return {
+                **receipt,
+                "status": "refused",
+                "error_code": BUNDLE_HAND_OVER_PENDING,
+            }
+        return self.queue.enqueue_job(
+            handover_id=hand_over.handover_id,
+            kind=STAGED_BUNDLE_DELETION,
+            target=deletion.repository,
+            request=hand_over.request,
+            receipt=receipt,
+            now=self.clock(),
+        )
+
+    def _bundle_hand_over_pending(self, deletion: DeleteStagedBundle) -> bool:
+        """Whether a bundle for the deletion's folder is still pending here."""
+        if self.queue is None:
+            raise AssertionError
+        return any(
+            request.get("prefix") == deletion.prefix
+            and request.get("run_id") == deletion.run_id
+            for _, request in self.queue.requests_with_status(
+                deletion.repository, kind=DATASET_BUNDLE, status="pending"
+            )
+        )
+
     def _queue_for_collector(
         self,
         handover_id: str,
@@ -388,7 +455,8 @@ class HuggingFaceModule:
         """Queue a hand-over's collector row, with the file copies it submits.
 
         Called once a bundle's or publication's Hugging Face row is queued,
-        and before a promotion's or withdrawal's (see ``_release_change``).
+        and before a promotion's or withdrawal's, or a publication's that may
+        change its release's current build (see ``_release_change``).
         ``copies`` returns the bytes copied at hand-over. It is called only
         when the hand-over has no collector row yet, since a repeated
         hand-over keeps the row's copies, and inside the error handling, so a
@@ -404,9 +472,10 @@ class HuggingFaceModule:
             queued = self.queue.job_receipt(handover_id, DESTINATION_COLLECTOR)
             files = copies() if queued is None else {}
             self.collector_delivery.enqueue_for_handover(handover_id, request, files)
-        # The Hugging Face row is queued, or (for a promotion or withdrawal)
-        # is queued next: any failure to queue the collector row only warns,
-        # and the request is answered with its Hugging Face receipt.
+        # The Hugging Face row is queued, or (for a promotion, a withdrawal or
+        # a publication that asks to make its build current) is queued next:
+        # any failure to queue the collector row only warns, and the request
+        # is answered with its Hugging Face receipt.
         except Exception as error:  # noqa: BLE001
             self.delivery.warn_once(
                 "collector queue",
@@ -449,14 +518,26 @@ class HuggingFaceModule:
         for_collector = self.collector_delivery is not None and (
             wants_collector_submission(hand_over.request)
         )
-        if for_collector and not isinstance(change, PublishRelease):
-            # A promotion or withdrawal copies nothing. Its collector row is
-            # queued first, so that the Hugging Face row, however soon it
+        # A publication's files are not copied for Hugging Face; only the ones
+        # the collector takes, after the release lands. A promotion or
+        # withdrawal copies nothing.
+        copies: Callable[[], Mapping[str, bytes]] = (
+            partial(
+                copy_publication_files,
+                change,
+                submitted_file_names(hand_over.request),
+            )
+            if isinstance(change, PublishRelease)
+            else dict
+        )
+        collector_first = for_collector and wants_releases_record(hand_over.request)
+        if collector_first:
+            # Queued first, so that the Hugging Face row, however soon it
             # lands, finds it and keeps the releases.json it wrote for it.
-            self._queue_for_collector(hand_over.handover_id, hand_over.request, dict)
+            self._queue_for_collector(hand_over.handover_id, hand_over.request, copies)
         receipt = self.queue.enqueue_job(
             handover_id=hand_over.handover_id,
-            kind=RELEASE_CHANGE,
+            kind=release_change_kind(hand_over.request),
             target=hand_over.repository,
             request=hand_over.request,
             receipt={
@@ -472,17 +553,10 @@ class HuggingFaceModule:
                 "current": None,
             },
             now=self.clock(),
+            equivalent_kinds=RELEASE_CHANGE_KINDS,
         )
-        if for_collector and isinstance(change, PublishRelease):
-            # A publication's files are not copied for Hugging Face; only the
-            # ones the collector takes, after the release lands.
-            self._queue_for_collector(
-                hand_over.handover_id,
-                hand_over.request,
-                lambda: copy_publication_files(
-                    change, submitted_file_names(hand_over.request)
-                ),
-            )
+        if for_collector and not collector_first:
+            self._queue_for_collector(hand_over.handover_id, hand_over.request, copies)
         return receipt
 
     def _handover_receipt(self, message: JsonObject) -> dict[str, Any] | None:

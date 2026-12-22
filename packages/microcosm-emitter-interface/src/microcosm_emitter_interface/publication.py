@@ -6,10 +6,17 @@ role. The emitter writes the files to ``releases/<release>/<build>/`` and the
 updated ``releases.json`` in one commit, after the checks in
 ``microcosm_emitter_interface.releases``. With ``CollectorProvenance``, the
 emitter also submits the build's calibration diagnostics and Orrery inputs to
-the collector after that commit. ``PromoteBuild`` and ``WithdrawBuild``
-change only ``releases.json``; with ``CollectorProvenance``, the emitter
-submits that commit's ``releases.json`` to the collector, naming the build
-that is current after the change.
+the collector after that commit, and, when the commit makes the build
+current, that commit's ``releases.json`` too. ``PromoteBuild`` and
+``WithdrawBuild`` change only ``releases.json``; with ``CollectorProvenance``,
+the emitter submits that commit's ``releases.json`` to the collector, naming
+the build that is current after the change.
+
+A build may carry its verification report, ``verification_report.json`` with
+the role ``verification_report`` (``microcosm_emitter_interface.
+verification_reports``). A promotion may name that report by its SHA-256, and
+a promotion, or a publication that makes its build current, may give a forced
+reason; the release writer records both in its commit's description.
 
 Publication is not best-effort: the receipt says whether the change was
 ``published``, is still ``pending`` (retried from the emitter's queue) or was
@@ -26,15 +33,15 @@ withdrawal or a refused change once its cause is gone.
 
 from __future__ import annotations
 
-import re
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from microcosm_emitter_interface.bundles import handover_identifier
 from microcosm_emitter_interface.identifiers import (
+    _SHA256,
     bare_file_name,
+    new_request_id,
     repository_identifier,
     role_identifier,
     safe_identifier,
@@ -45,13 +52,16 @@ from microcosm_emitter_interface.releases import (
     is_pointer_file,
 )
 from microcosm_emitter_interface.submissions import CollectorProvenance
+from microcosm_emitter_interface.verification_reports import (
+    check_forced_reason,
+    check_report_files,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 RELEASE_MANIFEST_ROLE: Final = "release_manifest"
 RELEASE_CHANGE: Final = "release_change"
-_SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -84,11 +94,6 @@ class ReleaseFile:
         ):
             error_message = "bytes must be a nonnegative integer."
             raise ValueError(error_message)
-
-
-def new_request_id() -> str:
-    """Return a new random identifier for one release change request."""
-    return uuid.uuid4().hex
 
 
 def _check_reference(
@@ -161,6 +166,20 @@ class PublishRelease:
     ``collector`` waits until the Hub reports the commit that added its
     folder, and is ``refused`` with ``REQUEST_EXPIRED`` if that takes an
     hour, even with submissions off.
+
+    With ``collector`` and ``make_current``, the emitter also submits the
+    ``releases.json`` of the commit as a ``releases-record`` submission, as
+    for ``PromoteBuild``, when that commit made the build current: not when a
+    change to ``current`` requested after this one landed first. A retry that
+    finds the build already published sends the ``releases.json`` of the
+    commit that added its folder, if that one names the build as current,
+    whatever build is current now.
+
+    The files may include the build's verification report: at most one file
+    with the role ``verification_report``, named ``verification_report.json``,
+    a name no file of another role has.
+    ``forced_reason`` (with ``make_current`` only) is recorded, with the
+    report's path and SHA-256, in the description of the release commit.
     """
 
     repository: str
@@ -171,6 +190,7 @@ class PublishRelease:
     files: Sequence[ReleaseFile]
     request_id: str = field(default_factory=new_request_id)
     collector: CollectorProvenance | None = None
+    forced_reason: str | None = None
     protocol_version: int = field(default=PROTOCOL_VERSION, repr=False)
 
     def __post_init__(self) -> None:
@@ -180,8 +200,11 @@ class PublishRelease:
         identifier rules, ``make_current`` must be a bool, the files must
         be ``ReleaseFile`` values with distinct names, among them
         ``release_manifest.json``, which alone has the role
-        ``release_manifest``, and a given ``collector`` must be a
-        ``CollectorProvenance`` naming this release and build.
+        ``release_manifest``, and at most one report, named
+        ``verification_report.json``, a name no other file has. A given
+        ``collector`` must be a ``CollectorProvenance`` naming this release
+        and build, and a given ``forced_reason`` must pass
+        ``check_forced_reason`` and needs ``make_current``.
         """
         _check_reference(self.repository, self.release, self.build, self.request_id)
         role_identifier(self.release_role, label="release_role")
@@ -207,17 +230,25 @@ class PublishRelease:
         if [item.role for item in self.files].count(RELEASE_MANIFEST_ROLE) != 1:
             error_message = f"Only {RELEASE_MANIFEST_NAME} has its role."
             raise ValueError(error_message)
+        check_report_files(self.files, holder="build")
         _check_collector(
             self.collector,
             release=self.release,
             build=self.build,
             change_name="publication",
         )
+        if self.forced_reason is not None:
+            check_forced_reason(self.forced_reason)
+            if not self.make_current:
+                error_message = "A forced reason needs make_current."
+                raise ValueError(error_message)
 
     def message(self) -> dict[str, Any]:
         """Return the ``publish_release`` request, with absolute local paths.
 
-        The ``collector`` key is present only when ``collector`` is given.
+        The ``forced_reason`` and ``collector`` keys are present only when
+        given, so a publication without them keeps its message and hand-over
+        ID.
         """
         message: dict[str, Any] = {
             "protocol_version": self.protocol_version,
@@ -239,6 +270,8 @@ class PublishRelease:
                 for item in self.files
             ],
         }
+        if self.forced_reason is not None:
+            message["forced_reason"] = self.forced_reason
         return _with_collector(message, self.collector)
 
     def handover_id(self) -> str:
@@ -268,6 +301,20 @@ class PromoteBuild:
     submitted when handed over again with submissions on
     (``RELEASES_RECORD_MISSING``); request it again with a new
     ``request_id``.
+
+    ``verification_report_sha256`` names the build's verification report,
+    ``releases/<release>/<build>/verification_report.json``, by its SHA-256.
+    The release writer refuses the promotion when that file is not in the
+    build's folder (``VERIFICATION_REPORT_MISSING``) or its bytes have another
+    SHA-256 (``VERIFICATION_REPORT_DIFFERS``), also when the build is
+    already current; it reads nothing else of the report. ``forced_reason``
+    says why the promotion goes ahead although promotion checks did not
+    pass, for example for a rollback to a build without a report. Either,
+    both or neither may be given. The release writer writes the report's
+    path and SHA-256, and the reason, into the description of the
+    promotion's commit, whose title stays as without them; when the build is
+    already current, nothing is written. A release repository may be
+    public, and so is the reason in it.
     """
 
     repository: str
@@ -275,14 +322,18 @@ class PromoteBuild:
     build: str
     request_id: str = field(default_factory=new_request_id)
     collector: CollectorProvenance | None = None
+    verification_report_sha256: str | None = None
+    forced_reason: str | None = None
     protocol_version: int = field(default=PROTOCOL_VERSION, repr=False)
 
     def __post_init__(self) -> None:
-        """Raise ``ValueError`` if an identifier or ``collector`` is invalid.
+        """Raise ``ValueError`` if an identifier or another given field is invalid.
 
-        The identifiers must follow the shared identifier rules, and a given
+        The identifiers must follow the shared identifier rules, a given
         ``collector`` must be a ``CollectorProvenance`` naming this release
-        and build.
+        and build, a given ``verification_report_sha256`` must be 64 lowercase
+        hexadecimal digits, and a given ``forced_reason`` must pass
+        ``check_forced_reason``.
         """
         _check_reference(self.repository, self.release, self.build, self.request_id)
         _check_collector(
@@ -291,23 +342,37 @@ class PromoteBuild:
             build=self.build,
             change_name="promotion",
         )
+        if self.verification_report_sha256 is not None and (
+            not isinstance(self.verification_report_sha256, str)
+            or not _SHA256.fullmatch(self.verification_report_sha256)
+        ):
+            error_message = (
+                "verification_report_sha256 must be a lowercase hexadecimal digest."
+            )
+            raise ValueError(error_message)
+        if self.forced_reason is not None:
+            check_forced_reason(self.forced_reason)
 
     def message(self) -> dict[str, Any]:
         """Return the ``promote_build`` request.
 
-        The ``collector`` key is present only when ``collector`` is given.
+        The ``verification_report_sha256``, ``forced_reason`` and
+        ``collector`` keys are present only when given, so a promotion
+        without them keeps its message and hand-over ID.
         """
-        return _with_collector(
-            {
-                "protocol_version": self.protocol_version,
-                "command": "promote_build",
-                "request_id": self.request_id,
-                "repository": self.repository,
-                "release": self.release,
-                "build": self.build,
-            },
-            self.collector,
-        )
+        message: dict[str, Any] = {
+            "protocol_version": self.protocol_version,
+            "command": "promote_build",
+            "request_id": self.request_id,
+            "repository": self.repository,
+            "release": self.release,
+            "build": self.build,
+        }
+        if self.verification_report_sha256 is not None:
+            message["verification_report_sha256"] = self.verification_report_sha256
+        if self.forced_reason is not None:
+            message["forced_reason"] = self.forced_reason
+        return _with_collector(message, self.collector)
 
     def handover_id(self) -> str:
         """Return the hand-over identifier the emitter also computes for it."""
@@ -385,7 +450,9 @@ class ReleaseReceipt(TypedDict):
     last attempt's ``error_code`` (``REPOSITORY_UNAVAILABLE``,
     ``UPLOAD_FAILED``, ``PARENT_CONFLICT``, ``CREDENTIAL_MISSING``,
     ``PRESERVED_FILES_MISSING``). A refusal's ``error_code`` names the broken
-    rule, for example ``BUILD_FOLDER_EXISTS`` or ``POINTER_FILES_PRESENT``;
+    rule, for example ``BUILD_FOLDER_EXISTS`` or ``POINTER_FILES_PRESENT``, or
+    ``VERIFICATION_REPORT_MISSING`` or ``VERIFICATION_REPORT_DIFFERS`` for a
+    promotion whose named report is not in its build's folder or differs;
     ``REQUEST_EXPIRED`` when the change was still pending an hour after it was
     handed over; ``NEWER_CHANGE_LANDED`` when a promotion was overtaken: a
     change to ``current`` of the same release (a promotion, or a publication

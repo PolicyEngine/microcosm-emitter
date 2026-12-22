@@ -101,20 +101,23 @@ class HandoverJobs:
         destination: str = DESTINATION_HUGGING_FACE,
         files: Mapping[str, bytes] | None = None,
         equivalent_targets: Iterable[str] = (),
+        equivalent_kinds: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Durably record a hand-over once; repeating it returns its receipt.
 
         ``files`` are the bytes copied at hand-over, stored with the job in
         one transaction and kept until every destination has settled. A job
         already queued for one of ``equivalent_targets``, other names of the
-        same target, is the same hand-over.
+        same target, or under one of ``equivalent_kinds``, kinds that
+        another emitter release gives the same request, is the same
+        hand-over.
         """
         with self._sessions.begin() as session:
             existing = session.get(HandoverJob, (handover_id, destination))
             if existing is not None:
                 if (
                     existing.request != dict(request)
-                    or existing.kind != kind
+                    or existing.kind not in {kind, *equivalent_kinds}
                     or existing.target not in {target, *equivalent_targets}
                 ):
                     error_message = (
@@ -297,6 +300,7 @@ class HandoverJobs:
         committed: bool = False,
         retry_after: float | None = None,
         files: Mapping[str, bytes] | None = None,
+        settled_kind: str | None = None,
     ) -> bool:
         """Record one attempt; only the current lease holder may do so.
 
@@ -304,9 +308,12 @@ class HandoverJobs:
         backoff for its number of attempts. ``files`` are kept with the
         hand-over in the same transaction, as the copies made at hand-over
         are, for its other destinations: the release writer keeps the
-        ``releases.json`` a described promotion or withdrawal wrote, for its
-        collector row. Like the copies, they are removed once every
-        destination has settled, at once when none is still pending. Returns
+        ``releases.json`` that a described promotion, withdrawal, or
+        publication with ``make_current`` wrote or found, for its collector
+        row. Like the copies, they are removed once every
+        destination has settled, at once when none is still pending. A job
+        that settles is stored under ``settled_kind`` when given, the kind
+        earlier emitter releases read its kind of job under. Returns
         whether the attempt was recorded: False when the lease was lost, and
         then ``files`` are not kept either.
         """
@@ -333,6 +340,8 @@ class HandoverJobs:
                 )
             else:
                 row.status = str(receipt["status"])
+                if settled_kind is not None:
+                    row.kind = settled_kind
                 still_pending = session.scalar(
                     select(HandoverJob.destination)
                     .where(
