@@ -168,19 +168,20 @@ class CollectorDelivery:
         """Send one batch for a run another build left; return whether accepted.
 
         Only a service whose own run is registered, and not refused since, does
-        so: the collector accepts its login. The collector accepts the events
-        only from the user who registered the run. The other run's record is
-        never changed, whatever the answer: its state and the reason it waits
-        belong to its own service.
+        so: the collector accepts its login. This run's events go first, as a
+        given token may expire before both are sent, so other runs wait while
+        this one has any. The collector accepts the events only from the user who
+        registered the run. The other run's record is never changed, whatever the
+        answer: its state and the reason it waits belong to its own service.
         """
         if (
             not self._registered
-            or not self._backoff.ready()
             or not self._other_runs_backoff.ready()
+            or self.spool.has_deliverable(*self._own_run)
         ):
             return False
-        run = self._next_other_run()
-        if run is None:
+        self._update_line()
+        if not self._other_runs:
             return False
         try:
             _, token = self.session.credential()
@@ -189,6 +190,8 @@ class CollectorDelivery:
         if token is None:
             self._other_runs_backoff.defer()
             return False
+        # Only now does the run take its turn: without a login it keeps its place.
+        run = self._other_runs.pop(0)
         # Read after the login, which can take a while: the run's own service
         # may have made it local-only in the meantime.
         events = self.spool.batch(*run, deliverable_only=True)
@@ -208,11 +211,11 @@ class CollectorDelivery:
             self._other_runs_backoff.defer()
         return False
 
-    def _next_other_run(self) -> _RunKey | None:
-        """Take the next other run off the front of the line.
+    def _update_line(self) -> None:
+        """Bring the line of other runs up to date with the queue.
 
-        A run that still has events afterwards joins the end again, so every run
-        gets its turn, unless the collector refused its events for good. Runs
+        A run that still has events after its turn joins the end again, so every
+        run gets its turn, unless the collector refused its events for good. Runs
         join in the order they were last written to, idle longest first.
         """
         pending = [
@@ -220,10 +223,9 @@ class CollectorDelivery:
             for run in map(_run_key, self.spool.pending_runs())
             if run != self._own_run and run not in self._refused_other_runs
         ]
-        line = [run for run in self._other_runs if run in pending]
-        line += [run for run in pending if run not in line]
-        self._other_runs = line[1:]
-        return line[0] if line else None
+        still_pending, in_line = set(pending), set(self._other_runs)
+        self._other_runs = [run for run in self._other_runs if run in still_pending]
+        self._other_runs += [run for run in pending if run not in in_line]
 
     def _post_events(
         self, run: _RunKey, events: list[dict[str, Any]], token: str

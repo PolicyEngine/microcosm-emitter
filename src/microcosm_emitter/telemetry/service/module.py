@@ -120,10 +120,10 @@ class TelemetryModule:
     def tick(self, now: float) -> None:
         """Do the periodic work: a heartbeat, pruning and delivery.
 
-        Delivery sends a batch that another build left in the queue, unless this
-        run has finished, and then this run's own events. That order matters at
-        shutdown, which waits for the tick in progress: once this run's upload
-        starts, the only events still to be sent are its own.
+        Delivery sends this run's events. When none are waiting and the run has
+        not finished, it first sends a batch that another build left in the queue.
+        Shutdown waits for the tick in progress, and this order means that nothing
+        follows this run's own upload in it.
 
         ``now`` is a ``time.monotonic()`` reading, which stops while the
         machine sleeps. Each tick samples the build's processes and checks the

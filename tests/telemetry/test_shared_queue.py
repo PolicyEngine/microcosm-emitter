@@ -127,13 +127,9 @@ def service(spool, run, login) -> CollectorDelivery:
 
 
 def flush(delivery: CollectorDelivery) -> bool:
-    """Send a batch of this run, then one of another; return whether any went.
-
-    A module's tick makes the same two calls the other way round. Starting with
-    this run saves these tests a pass that only registers it.
-    """
-    own_accepted = delivery.flush_own_run()
-    return delivery.flush_another_run() or own_accepted
+    """Make a tick's calls in its order; return whether any batch was accepted."""
+    other_accepted = delivery.flush_another_run()
+    return delivery.flush_own_run() or other_accepted
 
 
 def row(spool: EventSpool, run: dict[str, object]) -> tuple[object, ...]:
@@ -233,7 +229,9 @@ def test_a_registered_run_left_by_an_earlier_build_is_delivered(
     before = row(spool, earlier)
     delivery = service(spool, registration("run-own"), Login("alice"))
 
-    # One batch of at most 100 events a pass.
+    assert flush(delivery)  # This service's own run.
+    assert queued(spool, earlier) == left[:100]  # As many as one batch reads.
+    # Then one batch of at most 100 events a pass.
     flush(delivery)
     assert queued(spool, earlier) == left[100:]
     flush(delivery)
@@ -277,10 +275,11 @@ def test_a_refused_run_does_not_hold_back_the_next_one(
     collector.refused_events["refused"] = status
     before = row(spool, refused), queued(spool, refused)
     delivery = service(spool, registration("run-own"), Login("alice"))
+    assert flush(delivery)
     collector.requests.clear()
 
     flush(delivery)
-    assert collector.requests[-1] == ("alice", "/v1/runs/run-refused/events")
+    assert collector.requests == [("alice", "/v1/runs/run-refused/events")]
     for _ in range(3):
         flush(delivery)
 
@@ -305,12 +304,14 @@ def test_a_failure_for_another_run_never_delays_this_one(
     collector.requests.clear()
 
     assert flush(delivery)
+    assert not flush(delivery)
     assert collector.requests_for("run-other") == 1
     assert (row(spool, other), queued(spool, other)) == before
     # A 401 refuses the token, so the next request needs a new one.
     assert login.invalidations == (1 if status == 401 else 0)
     append(spool, own)
     assert flush(delivery)  # This run is not in the other's backoff.
+    assert not flush(delivery)  # The other run is, with nothing else to send.
     assert collector.requests_for("run-other") == 1
     assert queued(spool, own) == []
 
@@ -333,17 +334,16 @@ def test_a_run_that_keeps_failing_does_not_hold_back_the_rest(
         append(spool, run)
     collector.refused_events["failing"] = status
     delivery = service(spool, registration("run-own"), Login("alice"))
-    collector.requests.clear()
+    assert flush(delivery)
 
     sent = []
     for _ in range(5):
         clock[0] += 100.0
         before = len(collector.requests)
         flush(delivery)
-        paths = [path for _, path in collector.requests[before:]]
-        sent.append([path for path in paths if "run-own" not in path][-1:])
+        sent.append([path for _, path in collector.requests[before:]])
         # A pass sends one other run's batch at most.
-        assert sum("/events" in path and "own" not in path for path in paths) <= 1
+        assert len(sent[-1]) <= 1
 
     # The failing run is tried first, and again only after the others.
     failing_path = "/v1/runs/run-failing/events"
@@ -380,63 +380,89 @@ def test_a_run_id_the_collector_cannot_know_is_refused_like_any_other(
     assert len(queued(spool, left)) == 1
 
 
-def test_this_runs_backlog_does_not_take_the_other_runs_turn(spool, collector) -> None:
+def test_other_runs_wait_while_this_run_has_events(spool, collector) -> None:
     other = registration("run-other")
     assert service(spool, other, Login("alice")).flush_own_run()
+    left = append(spool, other)  # So this run has been idle the longest.
     own = registration("run-own")
     delivery = service(spool, own, Login("alice"))
     waiting = [*queued(spool, own), *(append(spool, own) for _ in range(149))]
-    append(spool, other)  # So this service's run has been idle the longest.
 
     assert flush(delivery)
-
     assert queued(spool, own) == waiting[100:]
+    assert flush(delivery)
+    assert queued(spool, own) == []
+    assert queued(spool, other) == [left]
+
+    assert flush(delivery)
     assert queued(spool, other) == []
 
 
-def test_an_outage_costs_one_request_for_each_of_the_two_delays(
-    spool, collector, clock
-) -> None:
-    other = registration("run-other")
-    assert service(spool, other, Login("alice")).flush_own_run()
-    append(spool, other)
+def test_this_runs_new_event_is_never_sent_as_another_runs(spool, collector) -> None:
     own = registration("run-own")
     delivery = service(spool, own, Login("alice"))
     assert flush(delivery)
+    collector.requests.clear()
+    has_deliverable = spool.has_deliverable
+
+    def answer_just_before_an_event(*run: str) -> bool:
+        answer = has_deliverable(*run)
+        append(spool, own)  # The build's request thread writes at any moment.
+        return answer
+
+    with patch.object(spool, "has_deliverable", answer_just_before_an_event):
+        assert not delivery.flush_another_run()
+
+    assert collector.requests == []
+    assert delivery.flush_own_run()
+
+
+def test_a_token_about_to_expire_goes_to_this_runs_events(spool, collector) -> None:
+    other, own = registration("run-other"), registration("run-own")
+    assert service(spool, other, Login("alice")).flush_own_run()
+    login = Login("alice")
+    delivery = service(spool, own, login)
+    assert flush(delivery)
+    left = append(spool, other)
     append(spool, own)
+
+    def credential_for_one_request() -> SessionCredential:
+        login.answer, answer = "token_expired", login.answer
+        return SessionCredential(answer, "alice" if answer == "ok" else None)
+
+    with patch.object(login, "credential", credential_for_one_request):
+        assert flush(delivery)
+        assert not flush(delivery)
+
+    assert queued(spool, own) == []
+    assert queued(spool, other) == [left]
+
+
+def test_an_outage_costs_one_request_a_pass(spool, collector, clock) -> None:
+    other, own = registration("run-other"), registration("run-own")
+    assert service(spool, other, Login("alice")).flush_own_run()
+    delivery = service(spool, own, Login("alice"))
+    assert flush(delivery)
     append(spool, other)
     collector.outage = OSError("synthetic outage")
     collector.requests.clear()
 
+    for _ in range(3):
+        assert not flush(delivery)
+    assert collector.requests == [("alice", "/v1/runs/run-other/events")]
+
+    append(spool, own)  # This run doesn't wait for the other's delay.
     clock[0] += 100.0
-    for _ in range(3):  # In a tick's order.
-        assert not delivery.flush_another_run()
-        assert not delivery.flush_own_run()
-
-    assert collector.requests == [
-        ("alice", "/v1/runs/run-other/events"),
-        ("alice", "/v1/runs/run-own/events"),
-    ]
-
-
-def test_other_runs_wait_while_this_run_waits_to_retry(spool, collector, clock) -> None:
-    other, own = registration("run-other"), registration("run-own")
-    assert service(spool, other, Login("alice")).flush_own_run()
-    delivery = service(spool, own, Login("alice"))
-    assert delivery.flush_own_run()
-    append(spool, other)
-    append(spool, own)
-    collector.outage = 503
-    assert not delivery.flush_own_run()
-    collector.outage = None
     collector.requests.clear()
+    for _ in range(3):
+        assert not flush(delivery)
+    assert collector.requests == [("alice", "/v1/runs/run-own/events")]
 
-    assert not delivery.flush_another_run()
-    assert collector.requests == []
-
+    collector.outage = None
     clock[0] += 100.0
-    assert delivery.flush_another_run()
-    assert queued(spool, other) == []
+    assert flush(delivery)
+    assert flush(delivery)
+    assert queued(spool, own) == queued(spool, other) == []
 
 
 def test_a_service_whose_run_is_refused_stops_sending_other_runs(
@@ -467,6 +493,7 @@ def test_run_keys_do_not_join_run_and_producer_ids(spool, collector) -> None:
     delivery = service(spool, own, Login("alice"))
 
     assert flush(delivery)
+    assert flush(delivery)
 
     assert collector.producers == {("a:b", "c"), ("a", "b:c")}
     assert left in collector.events
@@ -481,8 +508,11 @@ def test_a_run_that_failed_once_is_retried_while_another_stays_busy(
         assert service(spool, run, Login("alice")).flush_own_run()
         append(spool, run)
     delivery = service(spool, registration("run-own"), Login("alice"))
+    assert flush(delivery)
     collector.refused_events["failing"] = status
-    flush(delivery)
+    collector.requests.clear()
+    assert not flush(delivery)
+    assert collector.requests == [("alice", "/v1/runs/run-failed/events")]
     assert len(queued(spool, failed)) == 1
     collector.refused_events.clear()
 
@@ -492,6 +522,29 @@ def test_a_run_that_failed_once_is_retried_while_another_stays_busy(
         flush(delivery)
 
     assert queued(spool, failed) == []
+
+
+def test_a_failed_login_does_not_cost_a_run_its_turn(spool, collector, clock) -> None:
+    refused, waiting = registration("run-refused", "refused"), registration("run-next")
+    for run in (refused, waiting):
+        assert service(spool, run, Login("alice")).flush_own_run()
+        append(spool, run)
+    collector.refused_events["refused"] = 401
+    login = Login("alice")
+    delivery = service(spool, registration("run-own"), login)
+    assert flush(delivery)
+
+    # The 401 drops the token, and the next pass fails to get another.
+    for answer in ("ok", "unavailable", "ok"):
+        clock[0] += 100.0
+        login.answer = answer
+        flush(delivery)
+        if answer == "unavailable":
+            reads = login.reads
+            assert not flush(delivery)
+            assert login.reads == reads  # The login is asked again after a delay.
+
+    assert queued(spool, waiting) == []
 
 
 def test_a_run_made_local_only_during_the_login_is_not_sent(
@@ -522,6 +575,7 @@ def test_a_run_made_local_only_during_the_login_is_not_sent(
     passes=st.lists(
         st.tuples(
             st.sampled_from([None, 401, 408, 429, 503, "network"]),
+            st.sampled_from(["ok", "ok", "unavailable", "unreadable"]),
             st.sets(st.integers(0, 3)),
         ),
         min_size=8,
@@ -531,7 +585,8 @@ def test_a_run_made_local_only_during_the_login_is_not_sent(
 def test_every_run_gets_its_turn(passes) -> None:
     """A waiting run is tried within one turn of each run, whatever fails.
 
-    A run refused for good leaves the line, which another test covers.
+    A pass without a login is nobody's turn. A run refused for good leaves the
+    line, which another test covers.
     """
     now = [100.0]
     fake = Collector()
@@ -544,11 +599,13 @@ def test_every_run_gets_its_turn(passes) -> None:
     ):
         for run in others:
             assert service(spool, run, Login("alice")).flush_own_run()
-        delivery = service(spool, registration("run-own"), Login("alice"))
+        login = Login("alice")
+        delivery = service(spool, registration("run-own"), login)
         assert delivery.flush_own_run()
         waited = dict.fromkeys(range(4), 0)
-        for outage, written in passes:
+        for outage, answer, written in passes:
             now[0] += 100.0
+            login.answer = answer
             for index in written:
                 append(spool, others[index])
             waiting = {index for index in range(4) if queued(spool, others[index])}
@@ -556,6 +613,9 @@ def test_every_run_gets_its_turn(passes) -> None:
             fake.requests.clear()
             delivery.flush_another_run()
             tried = {path.split("/")[3] for _, path in fake.requests}
+            if answer != "ok":
+                assert not tried
+                continue
             assert len(tried) == min(1, len(waiting))
             for index in range(4):
                 missed = index in waiting and f"run-{index}" not in tried
@@ -594,6 +654,7 @@ def test_a_finished_run_sends_no_other_runs_events(
 
         append(spool, other)
         module.handle_message({"command": "complete"})
+        module.tick(time.monotonic())  # Sends this run's last events.
         module.tick(time.monotonic())
 
         assert len(queued(spool, other)) == 1
