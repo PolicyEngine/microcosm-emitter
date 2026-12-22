@@ -89,7 +89,7 @@ def test_the_run_started_event_carries_the_description_beside_the_identity(
         ModuleContext(os.getpid()),
     )
     module.initialize()
-    module.delivery.flush_once = Mock()
+    module.delivery = Mock()
     try:
         started = module.spool.batch("environment-run", "producer")[0]
     finally:

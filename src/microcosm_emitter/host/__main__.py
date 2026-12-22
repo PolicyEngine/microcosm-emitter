@@ -73,7 +73,7 @@ def main(
     parser.add_argument(
         "--skip-unavailable-modules",
         action="store_true",
-        help="Start without requested modules that are missing or unavailable.",
+        help="Start without requested modules that this emitter does not install.",
     )
     args = parser.parse_args(argv)
     try:
@@ -100,7 +100,7 @@ def main(
             modules=modules,
             is_parent_alive=parent.alive,
             description=hello_response,
-        ).run(skip_unavailable=args.skip_unavailable_modules)
+        ).run()
     # Any failure exits 1 with only safe_startup_error's fixed reason, never the
     # exception's details.
     except Exception as error:  # noqa: BLE001

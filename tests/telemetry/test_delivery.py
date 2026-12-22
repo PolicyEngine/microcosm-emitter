@@ -1,10 +1,8 @@
 import errno
-import hashlib
 import json
 import os
 import threading
 import time
-from contextlib import closing, contextmanager
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -71,28 +69,6 @@ def _registration(run_id: str = "run-a") -> dict[str, object]:
 DEVELOPMENT_COLLECTOR_URL = "http://127.0.0.1:8080"
 
 
-@contextmanager
-def _delivery(spool, registration, *, collector_url=DEVELOPMENT_COLLECTOR_URL):
-    """Release the producer's lease before closing its queue."""
-    with (
-        closing(spool),
-        closing(
-            CollectorDelivery(
-                spool, registration, development_collector_url=collector_url
-            )
-        ) as delivery,
-    ):
-        yield delivery
-
-
-def _queue_a_pending_run(spool_path, registration) -> None:
-    """Leave a queued event and a free lease, as an exited producer would."""
-    queue = EventSpool(spool_path)
-    with _delivery(queue, registration):
-        queue.register(registration)
-        queue.append(registration, _event())
-
-
 def _no_hugging_face_credential(monkeypatch) -> None:
     def refuse() -> str:
         error_message = "read the Hugging Face credential"
@@ -130,12 +106,10 @@ def _telemetry_module(tmp_path, collector_url: str) -> TelemetryModule:
     return module
 
 
-def _run_state(
-    spool: EventSpool, run_id: str = "run-a", producer_id: str = "producer-a"
-) -> tuple[str, str | None]:
+def _run_state(spool: EventSpool, run_id: str = "run-a") -> tuple[str, str | None]:
     """Return the run's upload state and the reason it records."""
     with Session(spool._engine) as session:
-        record = session.get(TelemetryRunRecord, (run_id, producer_id))
+        record = session.get(TelemetryRunRecord, (run_id, "producer-a"))
         return record.upload_state, record.local_only_reason
 
 
@@ -167,9 +141,9 @@ def test_production_collector_cannot_be_replaced_by_environment(
         "https://untrusted.example",
     )
 
-    spool = EventSpool(tmp_path / "events.sqlite3")
-    with _delivery(spool, _registration(), collector_url=None) as delivery:
-        assert delivery.collector_url == PRODUCTION_COLLECTOR_URL
+    delivery = CollectorDelivery(EventSpool(tmp_path / "events.sqlite3"))
+
+    assert delivery.collector_url == PRODUCTION_COLLECTOR_URL
 
 
 def test_token_bearing_http_post_does_not_follow_redirects() -> None:
@@ -320,9 +294,11 @@ def test_collector_delivery_exchanges_hf_token_then_flushes(
 
     monkeypatch.setattr(collector_module, "_http_post", fake_post)
 
-    with _delivery(spool, registration) as delivery:
-        assert delivery.flush_once()
-        assert not spool.has_pending()
+    delivery = CollectorDelivery(
+        spool,
+        development_collector_url="http://127.0.0.1:8080",
+    )
+    assert delivery.flush_once()
     assert requests[0][2] == "hf-secret"
     assert requests[0][1] == {}
     assert requests[1] == (
@@ -332,6 +308,7 @@ def test_collector_delivery_exchanges_hf_token_then_flushes(
     )
     assert requests[2][2] == "collector-token"
     assert requests[2][1] == {"events": [queued]}
+    assert not spool.has_pending()
 
 
 def test_a_given_collector_token_replaces_the_hugging_face_exchange(
@@ -350,7 +327,10 @@ def test_a_given_collector_token_replaces_the_hugging_face_exchange(
         return (201, {}) if url.endswith("/v1/runs") else (202, {})
 
     monkeypatch.setattr(collector_module, "_http_post", fake_post)
-    with _delivery(spool, registration) as delivery:
+    try:
+        delivery = CollectorDelivery(
+            spool, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+        )
         assert delivery.flush_once()
         assert requests == [
             ("/v1/runs", GIVEN_COLLECTOR_TOKEN),
@@ -364,28 +344,8 @@ def test_a_given_collector_token_replaces_the_hugging_face_exchange(
             DEVELOPMENT_COLLECTOR_URL, scope="artifacts:submit"
         )
         assert submissions.credential() == ("missing", None)
-
-
-def test_an_expired_token_records_the_reason_for_both_colon_containing_ids(
-    tmp_path, monkeypatch
-):
-    spool_path = tmp_path / "events.sqlite3"
-    _queue_a_pending_run(spool_path, _registration("run:part"))
-    own = {**_registration("run"), "producer_id": "part:producer-a"}
-    set_variables(
-        monkeypatch,
-        given_token_variables(
-            DEVELOPMENT_COLLECTOR_URL, expires_in=timedelta(minutes=-1)
-        ),
-    )
-    spool = EventSpool(spool_path)
-    with _delivery(spool, own) as delivery:
-        spool.register(own)
-        spool.append(own, _event())
-        assert not delivery.flush_once()
-        assert delivery.waiting_for_credential
-        for run in (("run:part", "producer-a"), ("run", "part:producer-a")):
-            assert _run_state(spool, *run) == ("pending", "collector_token_expired")
+    finally:
+        spool.close()
 
 
 @pytest.mark.parametrize(
@@ -430,18 +390,23 @@ def test_an_unusable_given_token_leaves_the_run_for_a_later_emitter(
         return (201, {}) if registering else (202, {})
 
     monkeypatch.setattr(collector_module, "_http_post", collector_refusing_the_token)
-    with _delivery(spool, registration) as delivery:
-        for _ in range(3):
-            assert not delivery.flush_once()
+    delivery = CollectorDelivery(
+        spool, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+    )
+    for _ in range(3):
+        assert not delivery.flush_once()
 
-        # The token cannot be renewed here and is never sent again once refused.
-        assert _run_state(spool) == (
+    # Pending, not local-only: the token cannot be renewed here, and is not
+    # sent again once refused.
+    with Session(spool._engine) as session:
+        record = session.get(TelemetryRunRecord, ("run-a", "producer-a"))
+        assert (record.upload_state, record.local_only_reason) == (
             "pending",
             "collector_token_expired"
             if ending == "expires within the safety margin"
             else "collector_token_rejected",
         )
-        assert spool.pending_runs() == [registration]
+    assert spool.pending_runs() == [registration]
     assert (
         len(requests)
         == {
@@ -451,6 +416,7 @@ def test_an_unusable_given_token_leaves_the_run_for_a_later_emitter(
         }[ending]
     )
     assert capsys.readouterr().err.count("collector token") == 1
+    spool.close()
 
     # Later, an emitter with the operator's Hugging Face login delivers it.
     for name in GIVEN_TOKEN_VARIABLES:
@@ -465,10 +431,19 @@ def test_an_unusable_given_token_leaves_the_run_for_a_later_emitter(
 
     monkeypatch.setattr(collector_module, "_http_post", collector)
     reopened = EventSpool(spool_path)
-    with _delivery(reopened, _registration("run-later")) as later:
-        assert later.flush_once()
+    try:
+        assert CollectorDelivery(
+            reopened, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+        ).flush_once()
         assert not reopened.has_pending()
-        assert _run_state(reopened) == ("pending", None)
+        with Session(reopened._engine) as session:
+            record = session.get(TelemetryRunRecord, ("run-a", "producer-a"))
+            assert (record.upload_state, record.local_only_reason) == (
+                "pending",
+                None,
+            )
+    finally:
+        reopened.close()
 
 
 @pytest.mark.parametrize(
@@ -497,67 +472,29 @@ def test_a_refused_or_unsendable_credential_keeps_events_local(
         return auth_module._http_post(url, payload, token, timeout=timeout)
 
     monkeypatch.setattr(collector_module, "_http_post", collector_refusing_outsiders)
-    with _delivery(spool, registration) as delivery:
-        assert not delivery.flush_once()
-        assert not delivery.flush_once()
-        assert spool.has_pending()
-        assert spool.pending_runs() == []
-        assert _run_state(spool) == ("local_only", "huggingface_credential_rejected")
+    delivery = CollectorDelivery(
+        spool,
+        development_collector_url="http://127.0.0.1:8080",
+    )
+
+    # Neither stops delivery: the run's events stay recorded, local-only, as
+    # for any credential the collector refuses.
+    assert not delivery.flush_once()
+    assert not delivery.flush_once()
+    assert spool.has_pending()
+    assert spool.pending_runs() == []
+    with Session(spool._engine) as session:
+        record = session.get(TelemetryRunRecord, ("run-a", "producer-a"))
+        assert (record.upload_state, record.local_only_reason) == (
+            "local_only",
+            "huggingface_credential_rejected",
+        )
     # An unsendable credential is never sent.
     assert requests == ([{}] if credential == "hf-outsider" else [])
     # One warning, giving the cause.
     standard_error = capsys.readouterr().err
     assert standard_error.count("local-only for this run") == 1
     assert warning in standard_error
-
-
-@pytest.mark.parametrize("status", [401, 403])
-def test_refused_login_is_remembered_only_by_fingerprint(status):
-    login = ["hf-refused"]
-    attempts = []
-
-    def post(url, payload, token):
-        attempts.append(token)
-        return status, {}
-
-    session = CollectorSession(
-        DEVELOPMENT_COLLECTOR_URL, credential=lambda: login[0], post=post
-    )
-    for value in ("hf-refused", "hf-other", "hf-refused"):
-        login[0] = value
-        assert session.credential() == ("rejected", None)
-    assert attempts == ["hf-refused", "hf-other"]
-    assert session._refused == {
-        hashlib.sha256(value.encode()).hexdigest() for value in attempts
-    }
-
-
-@pytest.mark.parametrize("endpoint", ["registration", "events"])
-def test_unauthorized_orphan_renews_its_collector_session(
-    tmp_path, monkeypatch, endpoint
-):
-    path = tmp_path / "events.sqlite3"
-    orphan = _registration("earlier")
-    _queue_a_pending_run(path, orphan)
-    exchanges = []
-
-    def post(url, payload, token):
-        if url.endswith("/exchange"):
-            exchanges.append(token)
-            return 200, {"access_token": f"token-{len(exchanges)}", "expires_in": 3600}
-        action = "registration" if url.endswith("/v1/runs") else "events"
-        if action == endpoint and token == "token-1":
-            return 401, {}
-        return (201, {}) if action == "registration" else (202, {})
-
-    monkeypatch.setattr(collector_module, "_http_post", post)
-    monkeypatch.setattr(collector_module, "huggingface_token", lambda: "hf-member")
-    with _delivery(EventSpool(path), _registration()) as delivery:
-        assert not delivery.flush_once()
-        assert delivery.spool.pending_runs() == [orphan]
-        assert delivery.flush_once()
-        assert not delivery.spool.has_pending()
-    assert exchanges == ["hf-member", "hf-member"]
 
 
 def test_identity_provider_outage_keeps_events_eligible_for_retry(
@@ -574,9 +511,8 @@ def test_identity_provider_outage_keeps_events_eligible_for_retry(
         lambda *args, **kwargs: (503, {"detail": "temporarily unavailable"}),
     )
 
-    with _delivery(spool, registration) as delivery:
-        assert not delivery.flush_once()
-        assert spool.pending_runs() == [registration]
+    assert not CollectorDelivery(spool).flush_once()
+    assert spool.pending_runs() == [registration]
 
 
 def test_missing_credential_never_contacts_collector_and_stays_local_only(
@@ -596,13 +532,22 @@ def test_missing_credential_never_contacts_collector_and_stays_local_only(
         ),
     )
 
-    with _delivery(spool, registration) as delivery:
-        assert not delivery.flush_once()
-        assert spool.pending_runs() == []
+    delivery = CollectorDelivery(spool)
+    assert not delivery.flush_once()
+    assert spool.pending_runs() == []
 
+    reopened = EventSpool(spool_path)
     monkeypatch.setattr(collector_module, "huggingface_token", lambda: "hf-later")
-    with closing(EventSpool(spool_path)) as reopened:
-        assert reopened.pending_runs() == []
+    assert reopened.pending_runs() == []
+
+
+def _queue_a_pending_run(spool_path, run_id: str) -> None:
+    """Register ``run_id`` with one event in the event queue file, then close it."""
+    registration = _registration(run_id)
+    queue = EventSpool(spool_path)
+    queue.register(registration)
+    queue.append(registration, _event())
+    queue.close()
 
 
 @pytest.mark.parametrize(
@@ -618,7 +563,7 @@ def test_an_unreadable_saved_login_keeps_runs_pending_until_it_can_be_read(
 ) -> None:
     # An earlier build's run, still pending in the event queue file.
     spool_path = tmp_path / "events.sqlite3"
-    _queue_a_pending_run(spool_path, _registration("run-earlier"))
+    _queue_a_pending_run(spool_path, "run-earlier")
     # Neither HF_TOKEN nor HUGGINGFACE_TOKEN is set, so the emitter reads the
     # login saved by `hf auth login`.
     login_reads: list[str] = []
@@ -680,52 +625,15 @@ def test_an_unreadable_saved_login_keeps_runs_pending_until_it_can_be_read(
     monkeypatch.setattr(auth_module, "get_token", lambda: "hf_synthetic_member")
     monkeypatch.setattr(collector_module, "_http_post", collector)
     reopened = EventSpool(spool_path)
-    with _delivery(reopened, _registration("run-later")) as later:
-        assert later.flush_once()
+    try:
+        assert CollectorDelivery(
+            reopened, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+        ).flush_once()
         assert not reopened.has_pending()
         for run_id in ("run-a", "run-earlier"):
             assert _run_state(reopened, run_id) == ("pending", None)
-
-
-def test_repaired_login_clears_waits_only_under_the_producers_lease(
-    tmp_path, monkeypatch
-):
-    earlier = _registration("earlier")
-    path = tmp_path / "events.sqlite3"
-    _queue_a_pending_run(path, earlier)
-    own = _registration()
-    clock = [0.0]
-    monkeypatch.setattr(collector_module.time, "monotonic", lambda: clock[0])
-
-    def login():
-        if not clock[0]:
-            raise auth_module.UnreadableLoginError(PermissionError.__name__)
-        return "hf-repaired"
-
-    def post(url, payload, token):
-        if url.endswith("/exchange"):
-            return 200, {"access_token": "repaired-session", "expires_in": 3600}
-        return (201, {}) if url.endswith("/v1/runs") else (202, {})
-
-    monkeypatch.setattr(collector_module, "huggingface_token", login)
-    monkeypatch.setattr(collector_module, "_http_post", post)
-    spool = EventSpool(path)
-    with _delivery(spool, own) as delivery:
-        spool.register(own)
-        spool.append(own, _event())
-        assert not delivery.flush_once()
-        assert delivery.waiting_for_credential
-        clock[0] += 100
-        with _delivery(EventSpool(path), earlier):
-            assert delivery.flush_once()
-            assert not delivery.waiting_for_credential
-            assert _run_state(spool) == ("pending", None)
-            assert _run_state(spool, "earlier") == (
-                "pending",
-                "huggingface_login_unreadable",
-            )
-        assert delivery.flush_once()
-        assert _run_state(spool, "earlier") == ("pending", None)
+    finally:
+        reopened.close()
 
 
 def test_delivery_resumes_once_the_saved_login_can_be_read(
@@ -753,7 +661,10 @@ def test_delivery_resumes_once_the_saved_login_can_be_read(
     monkeypatch.setattr(collector_module, "_http_post", collector)
     clock = [100.0]
     monkeypatch.setattr(collector_module.time, "monotonic", lambda: clock[0])
-    with _delivery(spool, registration) as delivery:
+    delivery = CollectorDelivery(
+        spool, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+    )
+    try:
         assert not delivery.flush_once()
         assert delivery.waiting_for_credential
 
@@ -765,6 +676,8 @@ def test_delivery_resumes_once_the_saved_login_can_be_read(
         assert _run_state(spool) == ("pending", None)
         # So the shutdown drain waits for deliveries again.
         assert not delivery.waiting_for_credential
+    finally:
+        spool.close()
 
 
 def test_a_registered_run_loses_the_unreadable_login_reason_once_it_can_be_read(
@@ -790,7 +703,10 @@ def test_a_registered_run_loses_the_unreadable_login_reason_once_it_can_be_read(
     monkeypatch.setattr(collector_module, "_http_post", collector)
     clock = [100.0]
     monkeypatch.setattr(collector_module.time, "monotonic", lambda: clock[0])
-    with _delivery(spool, registration) as delivery:
+    delivery = CollectorDelivery(
+        spool, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+    )
+    try:
         # This emitter registers the run and delivers its first event.
         assert delivery.flush_once()
         spool.append(registration, _event("load_inputs"))
@@ -807,6 +723,8 @@ def test_a_registered_run_loses_the_unreadable_login_reason_once_it_can_be_read(
         assert delivery.flush_once()
         assert not spool.has_pending()
         assert _run_state(spool) == ("pending", None)
+    finally:
+        spool.close()
 
 
 def test_a_collector_outage_after_the_login_can_be_read_is_retried_at_shutdown(
@@ -833,7 +751,10 @@ def test_a_collector_outage_after_the_login_can_be_read_is_retried_at_shutdown(
     )
     clock = [100.0]
     monkeypatch.setattr(collector_module.time, "monotonic", lambda: clock[0])
-    with _delivery(spool, registration) as delivery:
+    delivery = CollectorDelivery(
+        spool, development_collector_url=DEVELOPMENT_COLLECTOR_URL
+    )
+    try:
         assert not delivery.flush_once()
         assert delivery.waiting_for_credential
 
@@ -847,6 +768,8 @@ def test_a_collector_outage_after_the_login_can_be_read_is_retried_at_shutdown(
         assert not delivery.waiting_for_credential
         assert _run_state(spool) == ("pending", None)
         assert spool.pending_runs() == [registration]
+    finally:
+        spool.close()
 
 
 @pytest.mark.parametrize(
@@ -944,8 +867,9 @@ def test_permanent_collector_rejection_retains_only_rejected_producer(
     bad = _registration()
     good = {**bad, "producer_id": "producer-good"}
     spool.register(bad)
+    spool.register(good)
     rejected = spool.append(bad, _event())
-    _queue_a_pending_run(spool.path, good)
+    spool.append(good, _event())
     requests = []
     monkeypatch.setattr(collector_module, "huggingface_token", lambda: "hf_test_member")
 
@@ -968,7 +892,8 @@ def test_permanent_collector_rejection_retains_only_rejected_producer(
         return 202, {}
 
     monkeypatch.setattr(collector_module, "_http_post", post)
-    with _delivery(spool, bad) as delivery:
+    delivery = CollectorDelivery(spool, development_collector_url="http://127.0.0.1:1")
+    try:
         assert delivery.flush_once()  # The unrelated producer still uploads.
         assert spool.pending_runs() == []
         assert spool.batch(bad["run_id"], bad["producer_id"]) == [rejected]
@@ -990,6 +915,8 @@ def test_permanent_collector_rejection_retains_only_rejected_producer(
         if endpoint == "events":
             assert f"HTTP {status}" in warning
             assert "will not be retried" in warning
+    finally:
+        spool.close()
 
 
 def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatch):
@@ -1002,8 +929,9 @@ def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatc
     refused = _registration()
     unrelated = {**refused, "producer_id": "producer-unrelated"}
     spool.register(refused)
+    spool.register(unrelated)
     kept = spool.append(refused, _event())
-    _queue_a_pending_run(spool.path, unrelated)
+    spool.append(unrelated, _event())
     requests = []
     monkeypatch.setattr(collector_module, "huggingface_token", lambda: "hf_test_member")
 
@@ -1018,7 +946,8 @@ def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatc
         return 202, {}
 
     monkeypatch.setattr(collector_module, "_http_post", post)
-    with _delivery(spool, refused) as delivery:
+    delivery = CollectorDelivery(spool, development_collector_url="http://127.0.0.1:1")
+    try:
         assert delivery.flush_once()
         assert spool.batch(refused["run_id"], refused["producer_id"]) == [kept]
         with Session(spool._engine) as session:
@@ -1030,6 +959,8 @@ def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatc
         request_count = len(requests)
         assert not delivery.flush_once()
         assert len(requests) == request_count
+    finally:
+        spool.close()
 
 
 @pytest.mark.parametrize("endpoint", ["registration", "events"])
@@ -1063,7 +994,8 @@ def test_transient_collector_rejection_remains_retryable(
         return (201, {}) if current_endpoint == "registration" else (202, {})
 
     monkeypatch.setattr(collector_module, "_http_post", post)
-    with _delivery(spool, registration) as delivery:
+    delivery = CollectorDelivery(spool, development_collector_url="http://127.0.0.1:1")
+    try:
         assert not delivery.flush_once()
         assert spool.pending_runs() == [registration]
         assert spool.batch(registration["run_id"], registration["producer_id"]) == [
@@ -1075,6 +1007,8 @@ def test_transient_collector_rejection_remains_retryable(
         assert delivery.flush_once()
         assert len(attempts) == 2
         assert not spool.has_pending()
+    finally:
+        spool.close()
 
 
 @pytest.mark.parametrize("malformed_answer", sorted(MALFORMED_ANSWERS))

@@ -5,7 +5,6 @@ import socket
 import threading
 import time
 import uuid
-from contextlib import closing
 
 import pytest
 from sqlalchemy.engine import make_url
@@ -162,8 +161,12 @@ def test_lost_ack_retries_same_event_after_restart_without_duplicates(
     address, reader = live_collector
     monkeypatch.setenv("HF_TOKEN", "hf_test_member")
     run = TelemetryRun(uuid.uuid4().hex, "UK", "contract")
-    registration = run.as_registration()
     path = tmp_path / "events.sqlite3"
+    spool = EventSpool(path)
+    spool.register(run.as_registration())
+    event = spool.append(
+        run.as_registration(), {"event_type": "run", "status": "started"}
+    )
     real_post = delivery_module._http_post
 
     def lose_ack(url, *args, **kwargs):
@@ -175,25 +178,18 @@ def test_lost_ack_retries_same_event_after_restart_without_duplicates(
         return response
 
     monkeypatch.setattr(delivery_module, "_http_post", lose_ack)
-    with (
-        closing(EventSpool(path)) as spool,
-        closing(
-            CollectorDelivery(spool, registration, development_collector_url=address)
-        ) as delivery,
-    ):
-        spool.register(registration)
-        event = spool.append(registration, {"event_type": "run", "status": "started"})
-        assert not delivery.flush_once()
-        assert spool.has_pending()
+    assert not CollectorDelivery(spool, development_collector_url=address).flush_once()
+    assert spool.has_pending()
+    spool.close()
     monkeypatch.setattr(delivery_module, "_http_post", real_post)
-    with (
-        closing(EventSpool(path)) as reopened,
-        closing(
-            CollectorDelivery(reopened, registration, development_collector_url=address)
-        ) as restarted,
-    ):
-        assert restarted.flush_once()
+    reopened = EventSpool(path)
+    try:
+        assert CollectorDelivery(
+            reopened, development_collector_url=address
+        ).flush_once()
         assert not reopened.has_pending()
+    finally:
+        reopened.close()
     response = reader.get(f"/v1/runs/{run.run_id}")
     assert response.status_code == 200
     assert [entry["event_id"] for entry in response.json()["events"]] == [
