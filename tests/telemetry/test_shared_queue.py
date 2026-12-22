@@ -258,6 +258,7 @@ def test_a_refused_run_does_not_hold_back_the_next_one(
         assert service(spool, run, Login("alice")).flush_own_run()
         append(spool, run)
     collector.refused_events["refused"] = status
+    spool.record_pending_reason("run-refused", "refused", "collector_token_expired")
     before = row(spool, refused), queued(spool, refused)
     delivery = service(spool, registration("run-own"), Login("alice"))
     collector.requests.clear()
@@ -278,6 +279,8 @@ def test_a_failure_for_another_run_never_delays_this_one(
     assert service(spool, other, Login("alice")).flush_once()
     append(spool, other)
     collector.refused_events["failing"] = status
+    spool.record_pending_reason("run-other", "failing", "collector_token_expired")
+    before = row(spool, other), queued(spool, other)
     own = registration("run-own")
     login = Login("alice")
     delivery = service(spool, own, login)
@@ -285,6 +288,7 @@ def test_a_failure_for_another_run_never_delays_this_one(
 
     assert delivery.flush_once()
     assert collector.requests_for("run-other") == 1
+    assert (row(spool, other), queued(spool, other)) == before
     # A 401 refuses the token, so the next request needs a new one.
     assert login.invalidations == (1 if status == 401 else 0)
     append(spool, own)
@@ -356,6 +360,20 @@ def test_a_run_id_the_collector_cannot_know_is_refused_like_any_other(
     assert paths[:2] == ["/v1/runs", "/v1/runs/a:run-own/events"]
     assert paths[2].count("/") == 4
     assert len(queued(spool, left)) == 1
+
+
+def test_this_runs_backlog_does_not_take_the_other_runs_turn(spool, collector) -> None:
+    other = registration("run-other")
+    assert service(spool, other, Login("alice")).flush_own_run()
+    own = registration("run-own")
+    delivery = service(spool, own, Login("alice"))
+    waiting = [*queued(spool, own), *(append(spool, own) for _ in range(149))]
+    append(spool, other)  # So this service's run has been idle the longest.
+
+    assert delivery.flush_once()
+
+    assert queued(spool, own) == waiting[100:]
+    assert queued(spool, other) == []
 
 
 def test_an_outage_sends_one_request_a_pass(spool, collector, clock) -> None:
