@@ -891,3 +891,74 @@ def test_an_overtaken_publication_with_nothing_else_to_submit_is_skipped(
         "NOT_MADE_CURRENT",
         [],
     )
+
+
+def test_an_earlier_release_leaves_release_changes_that_need_this_one(
+    submitting_module,
+):
+    """Emitter releases before this one claim only ``release_change`` rows.
+
+    Such a release would land a publication made current without keeping its
+    releases.json, and apply a promotion without its report check or reason.
+    """
+    controls = submitting_module
+    made_current = publication(controls, make_current=True)
+    hand_over(controls, made_current)
+    controls.module.query(
+        {
+            "protocol_version": 1,
+            "command": "promote_build",
+            "request_id": "promotion-1",
+            "repository": PRIVATE_REPOSITORY,
+            "release": RELEASE,
+            "build": BUILD,
+            "forced_reason": "Approved by the release owner after review.",
+        }
+    )
+    plain = publication(controls, request_id="release-request-2")
+    hand_over(controls, plain)
+
+    claims = [
+        controls.module.queue.claim_job(
+            PRIVATE_REPOSITORY,
+            now=controls.clock(),
+            lease_seconds=120,
+            kinds=["release_change"],
+        )
+        for _ in range(2)
+    ]
+
+    assert [None if claim is None else claim.handover_id for claim in claims] == [
+        handover_id_of(plain),
+        None,
+    ]
+
+
+def test_a_repeat_of_a_publication_an_earlier_release_queued_prints_no_error(
+    submitting_module, capsys
+):
+    """The rows an earlier release queued, under its own kinds, are the same."""
+    controls = submitting_module
+    message = publication(controls, make_current=True)
+    handover_id = handover_id_of(message)
+    for destination, kind, target in [
+        ("huggingface", "release_change", PRIVATE_REPOSITORY),
+        (
+            "collector",
+            "collector_submission",
+            controls.module.collector_delivery.target,
+        ),
+    ]:
+        controls.module.queue.enqueue_job(
+            handover_id=handover_id,
+            kind=kind,
+            target=target,
+            request=message,
+            receipt={"handover_id": handover_id, "status": "pending"},
+            now=controls.clock(),
+            destination=destination,
+        )
+
+    hand_over(controls, message)
+
+    assert "could not be queued for the collector" not in capsys.readouterr().err
