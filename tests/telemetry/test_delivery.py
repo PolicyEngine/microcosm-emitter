@@ -301,7 +301,7 @@ def test_collector_delivery_exchanges_hf_token_then_flushes(
         registration,
         development_collector_url="http://127.0.0.1:8080",
     )
-    assert delivery.flush_once()
+    assert delivery.flush_own_run()
     assert requests[0][2] == "hf-secret"
     assert requests[0][1] == {}
     assert requests[1] == (
@@ -334,7 +334,7 @@ def test_a_given_collector_token_replaces_the_hugging_face_exchange(
         delivery = CollectorDelivery(
             spool, registration, development_collector_url=DEVELOPMENT_COLLECTOR_URL
         )
-        assert delivery.flush_once()
+        assert delivery.flush_own_run()
         assert requests == [
             ("/v1/runs", GIVEN_COLLECTOR_TOKEN),
             ("/v1/runs/run-a/events", GIVEN_COLLECTOR_TOKEN),
@@ -397,18 +397,18 @@ def test_an_unusable_given_token_leaves_the_run_for_a_later_emitter(
         spool, registration, development_collector_url=DEVELOPMENT_COLLECTOR_URL
     )
     for _ in range(3):
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
 
     # Pending, not local-only: the token cannot be renewed here, and is not
     # sent again once refused.
     with Session(spool._engine) as session:
         record = session.get(TelemetryRunRecord, ("run-a", "producer-a"))
-        assert (record.upload_state, record.local_only_reason) == (
-            "pending",
+        reason = (
             "collector_token_expired"
             if ending == "expires within the safety margin"
-            else "collector_token_rejected",
+            else "collector_token_rejected"
         )
+        assert (record.upload_state, record.local_only_reason) == ("pending", reason)
     assert spool.pending_runs() == [registration]
     assert (
         len(requests)
@@ -443,17 +443,20 @@ def test_an_unusable_given_token_leaves_the_run_for_a_later_emitter(
     _queue_a_pending_run(spool_path, "run-later")
     reopened = EventSpool(spool_path)
     try:
-        assert CollectorDelivery(
+        later = CollectorDelivery(
             reopened,
             _registration("run-later"),
             development_collector_url=DEVELOPMENT_COLLECTOR_URL,
-        ).flush_once()
+        )
+        assert later.flush_own_run()
+        assert later.flush_another_run() is was_registered
         assert not reopened.batch("run-later", "producer-a")
         assert bool(reopened.batch("run-a", "producer-a")) is not was_registered
         with Session(reopened._engine) as session:
             record = session.get(TelemetryRunRecord, ("run-a", "producer-a"))
+            # The later service leaves the run's record alone either way.
             assert record.upload_state == "pending"
-            assert (record.local_only_reason is None) is was_registered
+            assert record.local_only_reason == reason
     finally:
         reopened.close()
 
@@ -492,8 +495,8 @@ def test_a_refused_or_unsendable_credential_keeps_events_local(
 
     # Neither stops delivery: the run's events stay recorded, local-only, as
     # for any credential the collector refuses.
-    assert not delivery.flush_once()
-    assert not delivery.flush_once()
+    assert not delivery.flush_own_run()
+    assert not delivery.flush_own_run()
     assert spool.has_pending()
     assert spool.pending_runs() == []
     with Session(spool._engine) as session:
@@ -524,7 +527,7 @@ def test_identity_provider_outage_keeps_events_eligible_for_retry(
         lambda *args, **kwargs: (503, {"detail": "temporarily unavailable"}),
     )
 
-    assert not CollectorDelivery(spool, registration).flush_once()
+    assert not CollectorDelivery(spool, registration).flush_own_run()
     assert spool.pending_runs() == [registration]
 
 
@@ -546,7 +549,7 @@ def test_missing_credential_never_contacts_collector_and_stays_local_only(
     )
 
     delivery = CollectorDelivery(spool, registration)
-    assert not delivery.flush_once()
+    assert not delivery.flush_own_run()
     assert spool.pending_runs() == []
 
     reopened = EventSpool(spool_path)
@@ -656,13 +659,13 @@ def test_delivery_resumes_once_the_saved_login_can_be_read(
         spool, registration, development_collector_url=DEVELOPMENT_COLLECTOR_URL
     )
     try:
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert delivery.waiting_for_credential
 
         # The user repairs the file, and the next attempt delivers the run.
         saved_login[0] = "hf_synthetic_member"
         clock[0] += 100.0
-        assert delivery.flush_once()
+        assert delivery.flush_own_run()
         assert not spool.has_pending()
         assert _run_state(spool) == ("pending", None)
         # So the shutdown drain waits for deliveries again.
@@ -699,19 +702,19 @@ def test_a_registered_run_loses_the_unreadable_login_reason_once_it_can_be_read(
     )
     try:
         # This emitter registers the run and delivers its first event.
-        assert delivery.flush_once()
+        assert delivery.flush_own_run()
         spool.append(registration, _event("load_inputs"))
 
         # When the exchanged token is renewed, the login cannot be read.
         saved_login[0] = PermissionError(13, "Permission denied", "/synthetic/hf/token")
         clock[0] += 3600.0
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert _run_state(spool) == ("pending", "huggingface_login_unreadable")
 
         # Once it can be read, the reason goes with the delivery.
         saved_login[0] = "hf_synthetic_member"
         clock[0] += 100.0
-        assert delivery.flush_once()
+        assert delivery.flush_own_run()
         assert not spool.has_pending()
         assert _run_state(spool) == ("pending", None)
     finally:
@@ -746,13 +749,13 @@ def test_a_collector_outage_after_the_login_can_be_read_is_retried_at_shutdown(
         spool, registration, development_collector_url=DEVELOPMENT_COLLECTOR_URL
     )
     try:
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert delivery.waiting_for_credential
 
         # The login can be read again, but the collector does not answer.
         saved_login[0] = "hf_synthetic_member"
         clock[0] += 100.0
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
 
         # So the shutdown drain retries, as for any outage, and the run no
         # longer says it waits for the login.
@@ -887,7 +890,7 @@ def test_permanent_collector_rejection_makes_only_this_run_local(
         spool, bad, development_collector_url="http://127.0.0.1:1"
     )
     try:
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert spool.pending_runs() == [unrelated]
         assert spool.batch(bad["run_id"], bad["producer_id"]) == [rejected]
         with Session(spool._engine) as session:
@@ -901,7 +904,7 @@ def test_permanent_collector_rejection_makes_only_this_run_local(
                 else "run_registration_rejected"
             )
         request_count = len(requests)
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert len(requests) == request_count
         warning = capsys.readouterr().err
         assert warning.count("local-only for this run") == 1
@@ -911,7 +914,7 @@ def test_permanent_collector_rejection_makes_only_this_run_local(
         # The unrelated producer's own service still uploads its events.
         assert CollectorDelivery(
             spool, unrelated, development_collector_url="http://127.0.0.1:1"
-        ).flush_once()
+        ).flush_own_run()
         assert spool.pending_runs() == []
     finally:
         spool.close()
@@ -948,7 +951,7 @@ def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatc
         spool, refused, development_collector_url="http://127.0.0.1:1"
     )
     try:
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert spool.pending_runs() == [unrelated]
         assert spool.batch(refused["run_id"], refused["producer_id"]) == [kept]
         with Session(spool._engine) as session:
@@ -958,7 +961,7 @@ def test_a_refused_events_request_makes_only_that_run_local(tmp_path, monkeypatc
             assert record.upload_state == "local_only"
             assert record.local_only_reason == "collector_authorization_rejected"
         request_count = len(requests)
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert len(requests) == request_count
     finally:
         spool.close()
@@ -999,15 +1002,15 @@ def test_transient_collector_rejection_remains_retryable(
         spool, registration, development_collector_url="http://127.0.0.1:1"
     )
     try:
-        assert not delivery.flush_once()
+        assert not delivery.flush_own_run()
         assert spool.pending_runs() == [registration]
         assert spool.batch(registration["run_id"], registration["producer_id"]) == [
             queued
         ]
-        assert not delivery.flush_once()  # Respect the retry deadline.
+        assert not delivery.flush_own_run()  # Respect the retry deadline.
         assert len(attempts) == 1
         clock[0] += 100.0
-        assert delivery.flush_once()
+        assert delivery.flush_own_run()
         assert len(attempts) == 2
         assert not spool.has_pending()
     finally:

@@ -68,8 +68,7 @@ LOCAL_ONLY_PRE_ELIGIBILITY: Final = "created_before_upload_eligibility"
 # run stays pending. If the collector had registered it, a later build's emitter
 # with a Hugging Face login of the same user delivers it.
 # Stored in the run's `local_only_reason` column, which the spool database
-# already has; a registration or an accepted batch clears it. These are codes,
-# not secrets.
+# already has; only the run's own emitter clears it. These are codes, not secrets.
 PENDING_GIVEN_TOKEN_EXPIRED: Final = "collector_token_expired"  # noqa: S105
 PENDING_GIVEN_TOKEN_REJECTED: Final = "collector_token_rejected"  # noqa: S105
 # Why a pending run waits: the login saved by `hf auth login` could not be read,

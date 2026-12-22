@@ -96,8 +96,8 @@ class CollectorDelivery:
     The builds on one machine share the event queue file. The collector's
     answers about this service's login or registration decide only this
     service's own run. For another build's run it sends events and removes the
-    ones the collector accepts; it never registers that run or makes it
-    local-only.
+    ones the collector accepts; it never registers that run or changes its
+    record in the queue.
     """
 
     def __init__(
@@ -141,9 +141,8 @@ class CollectorDelivery:
         #: Other builds' runs whose events the collector refused. This service
         #: does not send them again; a later one tries once more.
         self._refused_other_runs: set[_RunKey] = set()
-        #: Other builds' runs whose last request failed, which wait until
-        #: every other pending run has had its turn.
-        self._failed_other_runs: set[_RunKey] = set()
+        #: Other builds' runs that wait for their turn, next one first.
+        self._other_runs: list[_RunKey] = []
 
     @property
     def waiting_for_credential(self) -> bool:
@@ -153,15 +152,6 @@ class CollectorDelivery:
         the saved Hugging Face login could not be read at the last attempt.
         """
         return self._given_token_unusable or self._waiting_for_login
-
-    def flush_once(self) -> bool:
-        """Attempt one delivery pass without waiting for retry deadlines.
-
-        This service's run goes first. Return whether the collector accepted
-        any events.
-        """
-        own_accepted = self.flush_own_run()
-        return self._flush_another_run() or own_accepted
 
     def flush_own_run(self) -> bool:
         """Send this service's next batch; return whether it was accepted."""
@@ -174,14 +164,14 @@ class CollectorDelivery:
             return False
         return self._deliver_own_events(token)
 
-    def _flush_another_run(self) -> bool:
-        """Send one batch for one run that another build left in the queue.
+    def flush_another_run(self) -> bool:
+        """Send one batch for a run another build left; return whether accepted.
 
         Only a service whose own run is registered, and not refused since, does
-        so: the collector accepts its login. A pass sends one such batch, so
-        that this service's run never waits for more than one other batch. The
-        collector accepts the events only from the user who registered the run.
-        Any refusal leaves the run as it was, for its own build or a later one.
+        so: the collector accepts its login. The collector accepts the events
+        only from the user who registered the run. The other run's record is
+        never changed, whatever the answer: its state and the reason it waits
+        belong to its own service.
         """
         if (
             not self._registered
@@ -199,14 +189,14 @@ class CollectorDelivery:
         if token is None:
             self._other_runs_backoff.defer()
             return False
-        events = self.spool.batch(*run)
+        # Read after the login, which can take a while: the run's own service
+        # may have made it local-only in the meantime.
+        events = self.spool.batch(*run, deliverable_only=True)
         if not events:
             return False
         status = self._post_events(run, events, token)
         if status == HTTPStatus.ACCEPTED:
             self._acknowledge(events)
-            # The run no longer waits for the login or token it recorded.
-            self.spool.record_pending_reason(*run, None)
             self._other_runs_backoff.reset()
             return True
         if status == HTTPStatus.UNAUTHORIZED:
@@ -215,26 +205,25 @@ class CollectorDelivery:
         elif status is not None and is_permanent_client_error(status):
             self._refused_other_runs.add(run)
         else:
-            self._failed_other_runs.add(run)
             self._other_runs_backoff.defer()
         return False
 
     def _next_other_run(self) -> _RunKey | None:
-        """Return the run idle longest that this service may still send.
+        """Take the next other run off the front of the line.
 
-        Runs whose last request failed come after the rest, so that one that
-        keeps failing never holds the others back.
+        A run that still has events afterwards joins the end again, whatever
+        the collector answered, so every run gets its turn. Runs join in the
+        order they were last written to, idle longest first.
         """
-        runs = [
+        pending = [
             run
             for run in map(_run_key, self.spool.pending_runs())
             if run != self._own_run and run not in self._refused_other_runs
         ]
-        waiting = [run for run in runs if run not in self._failed_other_runs]
-        if not waiting:
-            self._failed_other_runs.clear()
-            waiting = runs
-        return waiting[0] if waiting else None
+        line = [run for run in self._other_runs if run in pending]
+        line += [run for run in pending if run not in line]
+        self._other_runs = line[1:]
+        return line[0] if line else None
 
     def _post_events(
         self, run: _RunKey, events: list[dict[str, Any]], token: str
@@ -258,7 +247,7 @@ class CollectorDelivery:
 
     def _deliver_own_events(self, token: str) -> bool:
         """Send this run's next batch of events; return whether it was accepted."""
-        events = self.spool.batch(*self._own_run)
+        events = self.spool.batch(*self._own_run, deliverable_only=True)
         if not events:
             return False
         status = self._post_events(self._own_run, events, token)

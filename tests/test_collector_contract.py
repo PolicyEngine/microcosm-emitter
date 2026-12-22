@@ -182,7 +182,7 @@ def test_lost_ack_retries_same_event_after_restart_without_duplicates(
     monkeypatch.setattr(delivery_module, "_http_post", lose_ack)
     assert not CollectorDelivery(
         spool, run.as_registration(), development_collector_url=address
-    ).flush_once()
+    ).flush_own_run()
     assert spool.has_pending()
     spool.close()
     monkeypatch.setattr(delivery_module, "_http_post", real_post)
@@ -190,7 +190,7 @@ def test_lost_ack_retries_same_event_after_restart_without_duplicates(
     try:
         assert CollectorDelivery(
             reopened, run.as_registration(), development_collector_url=address
-        ).flush_once()
+        ).flush_own_run()
         assert not reopened.has_pending()
     finally:
         reopened.close()
@@ -227,7 +227,8 @@ def test_only_the_registering_users_later_builds_deliver_a_left_run(
         # Its own run, then one request for each of the two other runs.
         while len(delivery._refused_other_runs) + (2 - len(spool.pending_runs())) < 2:
             assert time.monotonic() < deadline
-            delivery.flush_once()
+            delivery.flush_own_run()
+            delivery.flush_another_run()
             time.sleep(0.05)
         assert spool.batch(run.run_id, run.producer_id) == []
 

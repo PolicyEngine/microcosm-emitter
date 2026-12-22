@@ -118,7 +118,12 @@ class TelemetryModule:
             self.lifecycle = state
 
     def tick(self, now: float) -> None:
-        """Do the periodic work: a heartbeat, pruning and one delivery pass.
+        """Do the periodic work: a heartbeat, pruning and delivery.
+
+        Delivery sends a batch that another build left in the queue, unless this
+        run has finished, and then this run's own events. That order matters at
+        shutdown, which waits for the tick in progress: once this run's upload
+        starts, the only events still to be sent are its own.
 
         ``now`` is a ``time.monotonic()`` reading, which stops while the
         machine sleeps. Each tick samples the build's processes and checks the
@@ -153,7 +158,9 @@ class TelemetryModule:
                 self._next_heartbeat = now + self.heartbeat_seconds
         # Network I/O must never hold the lock used by local message handling.
         self.spool.prune_if_due()
-        self.delivery.flush_once()
+        if not self.lifecycle.finished:
+            self.delivery.flush_another_run()
+        self.delivery.flush_own_run()
 
     def parent_exited(self) -> None:
         """Fail an unfinished run because the build process exited unexpectedly."""

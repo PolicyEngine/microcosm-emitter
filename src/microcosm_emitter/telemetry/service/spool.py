@@ -232,8 +232,15 @@ class EventSpool:
         run_id: str,
         producer_id: str,
         limit: int = BATCH_SIZE,
+        *,
+        deliverable_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return the next ordered batch for one producer."""
+        """Return the next ordered batch for one producer.
+
+        ``deliverable_only`` returns nothing for a local-only run. One statement
+        reads the events and the run's state, so the answer holds even when
+        another service has just made its run local-only.
+        """
         statement = (
             select(TelemetryEventRecord)
             .where(
@@ -243,6 +250,10 @@ class EventSpool:
             .order_by(TelemetryEventRecord.sequence)
             .limit(limit)
         )
+        if deliverable_only:
+            statement = statement.join(TelemetryEventRecord.run).where(
+                TelemetryRunRecord.upload_state == UPLOAD_STATE_PENDING
+            )
         with self._lock, self._session_factory() as session:
             events = session.scalars(statement).all()
             return [dict(event.payload) for event in events]
