@@ -1,0 +1,471 @@
+"""Builds that share one event queue file decide only their own runs."""
+
+import contextlib
+import os
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from sqlalchemy.orm import Session
+
+from microcosm_emitter.core.auth import SessionCredential, UnreadableLoginError
+from microcosm_emitter.core.models import TelemetryRunRecord
+from microcosm_emitter.host.contracts import ModuleContext
+from microcosm_emitter.telemetry.client import TelemetryRun
+from microcosm_emitter.telemetry.service import collector as collector_module
+from microcosm_emitter.telemetry.service import module as module_module
+from microcosm_emitter.telemetry.service.collector import CollectorDelivery
+from microcosm_emitter.telemetry.service.module import TelemetryModule
+from microcosm_emitter.telemetry.service.spool import EventSpool
+
+COLLECTOR_URL = "http://127.0.0.1:1"
+
+
+class Collector:
+    """The collector's ownership rules, in memory.
+
+    The user who registers a run first owns it. Only the owner may add
+    producers or events, and only for a registered producer.
+    """
+
+    def __init__(self) -> None:
+        self.owners: dict[str, str] = {}
+        self.producers: set[tuple[str, str]] = set()
+        self.events: dict[str, tuple[str, str]] = {}
+        #: Each request, as (user, path).
+        self.requests: list[tuple[str, str]] = []
+        #: A status that replaces the answer to every request, or an error.
+        self.outage: int | Exception | None = None
+        #: Producers whose events the collector answers with a given status.
+        self.refused_events: dict[str, int] = {}
+
+    def post(self, url, payload, token, *, timeout=5.0):
+        path = url.removeprefix(COLLECTOR_URL)
+        self.requests.append((token, path))
+        if isinstance(self.outage, Exception):
+            raise self.outage
+        if self.outage is not None:
+            return self.outage, {}
+        if path == "/v1/runs":
+            return self._register(payload, token), {}
+        return self._append(path.split("/")[3], payload["events"], token), {}
+
+    def _register(self, registration, user) -> int:
+        run_id = registration["run_id"]
+        if self.owners.setdefault(run_id, user) != user:
+            return 403
+        self.producers.add((run_id, registration["producer_id"]))
+        return 201
+
+    def _append(self, run_id, events, user) -> int:
+        if run_id not in self.owners:
+            return 404
+        if self.owners[run_id] != user:
+            return 403
+        for event in events:
+            if (run_id, event["producer_id"]) not in self.producers:
+                return 403
+            if event["producer_id"] in self.refused_events:
+                return self.refused_events[event["producer_id"]]
+        for event in events:
+            self.events[event["event_id"]] = (run_id, event["producer_id"])
+        return 202
+
+
+class Login:
+    """A collector session whose Hugging Face user, or answer, a test sets.
+
+    ``answer`` is ``ok``, a session answer without a token, or ``unreadable``.
+    """
+
+    def __init__(self, user: str, answer: str = "ok") -> None:
+        self.user = user
+        self.answer = answer
+        self.reads = 0
+
+    def credential(self) -> SessionCredential:
+        self.reads += 1
+        if self.answer == "unreadable":
+            error_type = "PermissionError"
+            raise UnreadableLoginError(error_type)
+        if self.answer != "ok":
+            return SessionCredential(self.answer)
+        return SessionCredential("ok", self.user)
+
+    def invalidate(self) -> None:
+        """Do nothing: the login's next answer is the test's."""
+
+
+def registration(run_id: str, producer_id: str = "producer") -> dict[str, object]:
+    return TelemetryRun(run_id, "US", "test", producer_id=producer_id).as_registration()
+
+
+def append(spool: EventSpool, run: dict[str, object]) -> str:
+    return spool.append(run, {"event_type": "run", "status": "started"})["event_id"]
+
+
+def service(spool, run, login) -> CollectorDelivery:
+    """Register ``run`` in the queue with one event and return its delivery."""
+    spool.register(run)
+    append(spool, run)
+    return CollectorDelivery(
+        spool, run, development_collector_url=COLLECTOR_URL, session=login
+    )
+
+
+def row(spool: EventSpool, run: dict[str, object]) -> tuple[object, ...]:
+    """Return everything the queue stores about ``run`` but its events."""
+    with Session(spool._engine) as session:
+        record = session.get(TelemetryRunRecord, (run["run_id"], run["producer_id"]))
+        return (
+            record.registration,
+            record.upload_state,
+            record.local_only_reason,
+            record.next_sequence,
+            record.updated_at,
+        )
+
+
+def queued(spool: EventSpool, run: dict[str, object]) -> list[str]:
+    return [
+        event["event_id"] for event in spool.batch(run["run_id"], run["producer_id"])
+    ]
+
+
+@pytest.fixture
+def collector(monkeypatch) -> Collector:
+    fake = Collector()
+    monkeypatch.setattr(collector_module, "_http_post", fake.post)
+    return fake
+
+
+@pytest.fixture
+def clock(monkeypatch) -> list[float]:
+    now = [100.0]
+    monkeypatch.setattr(collector_module.time, "monotonic", lambda: now[0])
+    return now
+
+
+@pytest.fixture
+def spool(tmp_path):
+    queue = EventSpool(tmp_path / "events.sqlite3")
+    yield queue
+    queue.close()
+
+
+@pytest.mark.parametrize("answer", ["missing", "rejected", "unsendable", "unreadable"])
+def test_an_unusable_login_leaves_other_builds_runs_unchanged(
+    spool, collector, clock, answer
+) -> None:
+    other = registration("run-other")
+    spool.register(other)
+    append(spool, other)
+    before = row(spool, other), queued(spool, other)
+    own = registration("run-own")
+    login = Login("alice", answer)
+    delivery = service(spool, own, login)
+
+    for _ in range(3):
+        assert not delivery.flush_once()
+
+    assert (row(spool, other), queued(spool, other)) == before
+    assert row(spool, own)[1] == ("pending" if answer == "unreadable" else "local_only")
+    assert collector.requests == []
+    # The login is not asked again on behalf of the other run.
+    assert login.reads == 1
+
+
+def test_another_builds_run_is_never_registered(spool, collector) -> None:
+    other = registration("run-other")
+    spool.register(other)
+    append(spool, other)
+    before = row(spool, other), queued(spool, other)
+    delivery = service(spool, registration("run-own"), Login("alice"))
+
+    assert delivery.flush_once()
+    for _ in range(3):
+        delivery.flush_once()
+
+    assert collector.owners == {"run-own": "alice"}
+    assert (row(spool, other), queued(spool, other)) == before
+    # The collector did not know the run, so this service asked only once.
+    assert collector.requests.count(("alice", "/v1/runs/run-other/events")) == 1
+
+    # Its own build then registers it under its own login.
+    theirs = CollectorDelivery(
+        spool, other, development_collector_url=COLLECTOR_URL, session=Login("bob")
+    )
+    assert theirs.flush_once()
+    assert collector.owners["run-other"] == "bob"
+    assert queued(spool, other) == []
+
+
+def test_a_registered_run_left_by_an_earlier_build_is_delivered(
+    spool, collector
+) -> None:
+    earlier = registration("run-earlier")
+    assert service(spool, earlier, Login("alice")).flush_once()
+    left = [append(spool, earlier) for _ in range(150)]
+    spool.record_pending_reason("run-earlier", "producer", "collector_token_expired")
+    delivery = service(spool, registration("run-own"), Login("alice"))
+
+    # One batch of at most 100 events a pass.
+    delivery.flush_once()
+    assert queued(spool, earlier) == left[100:]
+    delivery.flush_once()
+
+    assert queued(spool, earlier) == []
+    assert set(left) <= collector.events.keys()
+    assert row(spool, earlier)[1:3] == ("pending", None)
+
+
+def test_another_users_run_stays_pending_for_its_owner(spool, collector) -> None:
+    earlier = registration("run-earlier")
+    owner = service(spool, earlier, Login("bob"))
+    assert owner.flush_once()
+    left = append(spool, earlier)
+    before = row(spool, earlier)
+    delivery = service(spool, registration("run-own"), Login("alice"))
+
+    for _ in range(3):
+        delivery.flush_once()
+
+    assert row(spool, earlier) == before
+    assert queued(spool, earlier) == [left]
+    assert owner.flush_once()
+    assert queued(spool, earlier) == []
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 409, 413, 422])
+def test_a_refused_run_does_not_hold_back_the_next_one(
+    spool, collector, status
+) -> None:
+    refused, accepted = (
+        registration("run-refused", "refused"),
+        registration("run-accepted"),
+    )
+    for run in (refused, accepted):
+        assert service(spool, run, Login("alice")).flush_own_run()
+        append(spool, run)
+    collector.refused_events["refused"] = status
+    before = row(spool, refused), queued(spool, refused)
+    delivery = service(spool, registration("run-own"), Login("alice"))
+    collector.requests.clear()
+
+    for _ in range(4):
+        delivery.flush_once()
+
+    assert queued(spool, accepted) == []
+    assert (row(spool, refused), queued(spool, refused)) == before
+    assert collector.requests.count(("alice", "/v1/runs/run-refused/events")) == 1
+
+
+@pytest.mark.parametrize("status", [401, 408, 429, 503])
+def test_a_failure_for_another_run_never_delays_this_one(
+    spool, collector, clock, status
+) -> None:
+    other = registration("run-other", "failing")
+    assert service(spool, other, Login("alice")).flush_once()
+    append(spool, other)
+    collector.refused_events["failing"] = status
+    own = registration("run-own")
+    delivery = service(spool, own, Login("alice"))
+    path = ("alice", "/v1/runs/run-other/events")
+    collector.requests.clear()
+
+    assert delivery.flush_once()
+    assert collector.requests.count(path) == 1
+    append(spool, own)
+    assert delivery.flush_once()  # This run is not in the other's backoff.
+    assert collector.requests.count(path) == 1
+    assert queued(spool, own) == []
+
+    clock[0] += 100.0
+    collector.refused_events.clear()
+    assert delivery.flush_once()
+    assert queued(spool, other) == []
+
+
+def test_an_outage_sends_one_request_a_pass(spool, collector, clock) -> None:
+    other = registration("run-other")
+    assert service(spool, other, Login("alice")).flush_once()
+    append(spool, other)
+    own = registration("run-own")
+    delivery = service(spool, own, Login("alice"))
+    assert delivery.flush_once()
+    append(spool, own)
+    append(spool, other)
+    collector.outage = OSError("synthetic outage")
+    collector.requests.clear()
+
+    clock[0] += 100.0
+    assert not delivery.flush_once()
+    assert not delivery.flush_once()
+
+    assert collector.requests == [("alice", "/v1/runs/run-own/events")]
+
+
+def test_run_keys_do_not_join_run_and_producer_ids(spool, collector) -> None:
+    # Joined with a colon, both keys would read "a:b:c".
+    own, other = registration("a:b", "c"), registration("a", "b:c")
+    assert service(spool, other, Login("alice")).flush_once()
+    left = append(spool, other)
+    delivery = service(spool, own, Login("alice"))
+
+    assert delivery.flush_once()
+
+    assert collector.producers == {("a:b", "c"), ("a", "b:c")}
+    assert left in collector.events
+
+
+def test_shutdown_delivers_only_this_run(tmp_path, collector, monkeypatch) -> None:
+    path = tmp_path / "events.sqlite3"
+    spool = EventSpool(path)
+    other = registration("run-other")
+    service(spool, other, Login("alice"))
+    own = registration("run-own")
+    module = TelemetryModule(
+        {
+            "registration": own,
+            "spool_path": str(path),
+            "development_collector_url": COLLECTOR_URL,
+        },
+        ModuleContext(os.getpid()),
+    )
+    monkeypatch.setattr(
+        module_module, "shared_session", lambda *_arguments: Login("alice")
+    )
+    module.initialize()
+    try:
+        started = time.monotonic()
+        module.close(started + 5)
+
+        # The other run is still pending, and shutdown does not wait for it.
+        assert time.monotonic() - started < 1
+        assert {path for _, path in collector.requests} == {
+            "/v1/runs",
+            "/v1/runs/run-own/events",
+        }
+        assert queued(spool, own) == []
+        assert len(queued(spool, other)) == 1
+    finally:
+        spool.close()
+
+
+# Run and producer IDs that collide when joined, and one run with two producers.
+RUNS = [
+    registration("a:b", "c"),
+    registration("a", "b:c"),
+    registration("shared", "one"),
+    registration("shared", "two"),
+]
+ANSWERS = [
+    "ok",
+    "ok",
+    "missing",
+    "rejected",
+    "unsendable",
+    "unavailable",
+    "unreadable",
+    "token_expired",
+]
+SERVICES = st.integers(0, len(RUNS) - 1)
+STEPS = st.one_of(
+    st.tuples(st.just("append"), SERVICES),
+    st.tuples(st.just("flush"), SERVICES),
+    st.tuples(st.just("flush"), SERVICES),
+    st.tuples(st.just("drain"), SERVICES),
+    st.tuples(st.just("restart"), SERVICES),
+    st.tuples(st.just("login"), SERVICES, st.sampled_from(ANSWERS)),
+    st.tuples(st.just("outage"), st.sampled_from([None, 401, 429, 503, "network"])),
+    st.tuples(st.just("refuse"), SERVICES, st.sampled_from([403, 413, 503])),
+)
+
+
+def change(step, spool, fake, logins, services) -> None:
+    """Take a step that no delivery makes: an event, a login or a restart."""
+    match step:
+        case ("append", index):
+            append(spool, RUNS[index])
+        case ("login", index, answer):
+            logins[index].answer = answer
+        case ("restart", index):
+            services[index] = service(spool, RUNS[index], logins[index])
+        case ("outage", outage):
+            fake.outage = OSError("outage") if outage == "network" else outage
+        case ("refuse", index, status):
+            fake.refused_events = {str(RUNS[index]["producer_id"]): status}
+
+
+def assert_other_runs_kept(before, after, accepted, *, may_send: bool) -> None:
+    """Compare other runs, each as (row, queued event IDs), around one delivery."""
+    for (stored, events), (now_stored, left) in zip(before, after, strict=True):
+        sent = set(events) - set(left)
+        assert set(left) <= set(events)
+        assert sent <= accepted
+        if not sent:
+            assert now_stored == stored
+            continue
+        assert may_send
+        registration_and_state, sequence = stored[:2], stored[3]
+        assert (now_stored[:2], now_stored[3]) == (registration_and_state, sequence)
+        assert now_stored[2] is None
+
+
+@settings(
+    max_examples=60,
+    deadline=None,
+    database=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
+)
+@given(
+    users=st.lists(
+        st.sampled_from(["alice", "bob"]), min_size=len(RUNS), max_size=len(RUNS)
+    ),
+    steps=st.lists(STEPS, min_size=1, max_size=30),
+)
+def test_a_service_changes_only_its_own_run(users, steps) -> None:
+    """Whatever the logins, answers and order, services keep to their own runs.
+
+    After every delivery by one service, each other run keeps its registration
+    and upload state, loses only events the collector accepted, and at most has
+    its pending reason cleared by such a delivery. The collector registers a
+    run only for that run's own service.
+    """
+    fake = Collector()
+    logins = [Login(user) for user in users]
+    now = [100.0]
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        patch.object(collector_module, "_http_post", fake.post),
+        patch.object(collector_module.time, "monotonic", lambda: now[0]),
+        contextlib.closing(EventSpool(Path(directory) / "events.sqlite3")) as spool,
+    ):
+        services = [
+            service(spool, run, login) for run, login in zip(RUNS, logins, strict=True)
+        ]
+        for step in steps:
+            now[0] += 100.0
+            if step[0] not in {"flush", "drain"}:
+                change(step, spool, fake, logins, services)
+                continue
+            action, index = step
+            others = [run for run in RUNS if run != RUNS[index]]
+            before = [(row(spool, run), queued(spool, run)) for run in others]
+            producers = set(fake.producers)
+            if action == "flush":
+                services[index].flush_once()
+            else:
+                services[index].flush_own_run()
+            own = (RUNS[index]["run_id"], RUNS[index]["producer_id"])
+            assert fake.producers - producers <= {own}
+            assert_other_runs_kept(
+                before,
+                [(row(spool, run), queued(spool, run)) for run in others],
+                fake.events.keys(),
+                may_send=action == "flush",
+            )

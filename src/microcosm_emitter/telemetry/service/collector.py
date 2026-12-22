@@ -52,23 +52,57 @@ if TYPE_CHECKING:
 # messages to standard error on purpose; none is leftover debugging output.
 
 #: Session answers for a given token that can no longer be used, and the
-#: reason each pending run records.
+#: reason this service's run records.
 _UNUSABLE_GIVEN_TOKEN_REASONS: dict[SessionResult, str] = {
     "token_expired": PENDING_GIVEN_TOKEN_EXPIRED,
     "token_rejected": PENDING_GIVEN_TOKEN_REJECTED,
 }
 
 
-def _registration_key(registration: Mapping[str, Any]) -> str:
-    return f"{registration['run_id']}:{registration['producer_id']}"
+#: A run in the event queue, as (run ID, producer ID).
+type _RunKey = tuple[str, str]
+
+
+def _run_key(registration: Mapping[str, Any]) -> _RunKey:
+    """Return the key of the run that ``registration`` describes."""
+    return str(registration["run_id"]), str(registration["producer_id"])
+
+
+class _Backoff:
+    """Exponential wait between failed attempts."""
+
+    def __init__(self) -> None:
+        self._next_attempt_at = 0.0
+        self._retry_seconds = INITIAL_RETRY_SECONDS
+
+    def ready(self) -> bool:
+        """Return whether the next attempt is due."""
+        return time.monotonic() >= self._next_attempt_at
+
+    def defer(self) -> None:
+        """Wait before the next attempt, twice as long as after the last failure."""
+        self._next_attempt_at = time.monotonic() + self._retry_seconds
+        self._retry_seconds = min(MAX_RETRY_SECONDS, self._retry_seconds * 2)
+
+    def reset(self) -> None:
+        """Return to the shortest wait after a success."""
+        self._retry_seconds = INITIAL_RETRY_SECONDS
 
 
 class CollectorDelivery:
-    """Authenticate queued runs and deliver idempotent event batches."""
+    """Deliver this build's run, and send what other builds left in the queue.
+
+    The builds on one machine share the event queue file. The collector's
+    answers about this service's login or registration decide only this
+    service's own run. For another build's run it sends events and removes the
+    ones the collector accepts; it never registers that run or makes it
+    local-only.
+    """
 
     def __init__(
         self,
         spool: EventSpool,
+        registration: Mapping[str, Any],
         *,
         development_collector_url: str | None = None,
         collector_origin: str | None = None,
@@ -76,67 +110,123 @@ class CollectorDelivery:
     ) -> None:
         """Resolve the collector origin and hold the event queue and the session.
 
-        Without ``session``, a ``CollectorSession`` for that origin is created.
-        Raises ``ValueError`` when the origin settings are refused.
+        ``registration`` is this service's own run. Without ``session``, a
+        ``CollectorSession`` for that origin is created. Raises ``ValueError``
+        when the origin settings are refused.
         """
         self.collector_url = resolve_collector_origin(
             development_collector_url=development_collector_url,
             collector_origin=collector_origin,
         )
         self.spool = spool
+        self.registration = dict(registration)
+        self._own_run = _run_key(self.registration)
         self.session = session or CollectorSession(
             self.collector_url,
             post=_http_post,
             credential=huggingface_token,
         )
-        self._registered: set[str] = set()
-        self._warned_no_token = False
+        #: Whether the collector has registered this service's run and has not
+        #: refused it since.
+        self._registered = False
         self._warned_unreadable_login = False
         #: Set once the given collector token can no longer be used.
         self._given_token_unusable = False
-        #: The runs, as (run ID, producer ID), recorded as waiting for the
-        #: saved Hugging Face login to be readable; empty while it can be read.
-        self._waiting_for_login: set[tuple[str, str]] = set()
-        self._recorded_waiting: set[str] = set()
-        self._warned_denied: set[str] = set()
-        self._next_attempt_at = 0.0
-        self._retry_seconds = INITIAL_RETRY_SECONDS
+        #: Whether this service's run is recorded as waiting for the saved
+        #: Hugging Face login to be readable.
+        self._waiting_for_login = False
+        self._backoff = _Backoff()
+        self._other_runs_backoff = _Backoff()
+        #: Other builds' runs whose events the collector refused. This service
+        #: does not send them again; a later one tries once more.
+        self._refused_other_runs: set[_RunKey] = set()
 
     @property
     def waiting_for_credential(self) -> bool:
-        """Whether this emitter cannot deliver anything, so shutdown stops delivering.
+        """Whether this emitter cannot deliver its run, so shutdown stops delivering.
 
         That is so when the given collector token can no longer be used, or when
         the saved Hugging Face login could not be read at the last attempt.
         """
-        return self._given_token_unusable or bool(self._waiting_for_login)
+        return self._given_token_unusable or self._waiting_for_login
 
     def flush_once(self) -> bool:
-        """Attempt one delivery pass without waiting for retry deadlines."""
-        if time.monotonic() < self._next_attempt_at:
-            return False
-        made_progress = False
-        for registration in self.spool.pending_runs():
-            run_id = str(registration["run_id"])
-            registration_key = _registration_key(registration)
-            token = self._collector_token(registration)
-            if token is None:
-                continue
-            if registration_key not in self._registered and not self._register(
-                registration, token
-            ):
-                continue
-            if self._deliver_events(registration, run_id, token):
-                made_progress = True
-        return made_progress
+        """Attempt one delivery pass without waiting for retry deadlines.
 
-    def _deliver_events(
-        self, registration: Mapping[str, Any], run_id: str, token: str
-    ) -> bool:
-        """Send the run's next batch of events; return whether it was accepted."""
-        events = self.spool.batch(run_id, str(registration["producer_id"]))
+        This service's run goes first. Return whether the collector accepted
+        any events.
+        """
+        own_accepted = self.flush_own_run()
+        return self._flush_another_run() or own_accepted
+
+    def flush_own_run(self) -> bool:
+        """Send this service's next batch; return whether it was accepted."""
+        if not self._backoff.ready() or not self.spool.has_deliverable(*self._own_run):
+            return False
+        token = self._collector_token()
+        if token is None:
+            return False
+        if not self._registered and not self._register(token):
+            return False
+        return self._deliver_own_events(token)
+
+    def _flush_another_run(self) -> bool:
+        """Send one batch for one run that another build left in the queue.
+
+        Only a service whose own run is registered does so: the collector
+        accepts its login. A pass sends one such batch, so that this service's
+        run never waits for more than one other request. The collector accepts
+        the events only from the user who registered the run. Any refusal
+        leaves the run as it was, for its own build or a later one.
+        """
+        if (
+            not self._registered
+            or not self._backoff.ready()
+            or not self._other_runs_backoff.ready()
+        ):
+            return False
+        run = self._next_other_run()
+        if run is None:
+            return False
+        try:
+            _, token = self.session.credential()
+        except UnreadableLoginError:
+            token = None
+        if token is None:
+            self._other_runs_backoff.defer()
+            return False
+        events = self.spool.batch(*run)
         if not events:
             return False
+        status = self._post_events(run, events, token)
+        if status == HTTPStatus.ACCEPTED:
+            self._acknowledge(events)
+            # The run no longer waits for the login or token it recorded.
+            self.spool.record_pending_reason(*run, None)
+            self._other_runs_backoff.reset()
+            return True
+        if status == HTTPStatus.UNAUTHORIZED:
+            self.session.invalidate()
+            self._other_runs_backoff.defer()
+        elif status is not None and is_permanent_client_error(status):
+            self._refused_other_runs.add(run)
+        else:
+            self._other_runs_backoff.defer()
+        return False
+
+    def _next_other_run(self) -> _RunKey | None:
+        """Return the pending run idle longest that this service may still send."""
+        for registration in self.spool.pending_runs():
+            run = _run_key(registration)
+            if run != self._own_run and run not in self._refused_other_runs:
+                return run
+        return None
+
+    def _post_events(
+        self, run: _RunKey, events: list[dict[str, Any]], token: str
+    ) -> int | None:
+        """Send one batch; return the collector's status, or ``None`` without one."""
+        run_id, _ = run
         try:
             status, _ = _http_post(
                 self.collector_url + RUN_EVENTS_PATH_TEMPLATE.format(run_id=run_id),
@@ -144,68 +234,72 @@ class CollectorDelivery:
                 token,
             )
         except NETWORK_FAILURES:
-            self._defer_retry()
+            return None
+        return status
+
+    def _acknowledge(self, events: list[dict[str, Any]]) -> None:
+        self.spool.acknowledge([event["event_id"] for event in events])
+
+    def _deliver_own_events(self, token: str) -> bool:
+        """Send this run's next batch of events; return whether it was accepted."""
+        events = self.spool.batch(*self._own_run)
+        if not events:
             return False
+        status = self._post_events(self._own_run, events, token)
         if status == HTTPStatus.ACCEPTED:
-            self.spool.acknowledge([event["event_id"] for event in events])
-            self._retry_seconds = INITIAL_RETRY_SECONDS
+            self._acknowledge(events)
+            self._backoff.reset()
             return True
         if status == HTTPStatus.UNAUTHORIZED:
             self.session.invalidate()
         elif status == HTTPStatus.FORBIDDEN:
+            self._make_local_only(LOCAL_ONLY_REJECTED_COLLECTOR_AUTHORIZATION)
+        elif status is not None and is_permanent_client_error(status):
             self._make_local_only(
-                registration,
-                LOCAL_ONLY_REJECTED_COLLECTOR_AUTHORIZATION,
-            )
-        elif is_permanent_client_error(status):
-            self._make_local_only(
-                registration,
                 LOCAL_ONLY_REJECTED_EVENTS,
                 message=REJECTED_EVENTS_MESSAGE.format(status=int(status)),
             )
         else:
-            self._defer_retry()
+            self._backoff.defer()
         return False
 
-    def _collector_token(self, registration: Mapping[str, Any]) -> str | None:
+    def _collector_token(self) -> str | None:
+        """Return the token for this service's run, or record why there is none."""
         try:
             result, token = self.session.credential()
         except UnreadableLoginError as error:
-            self._wait_for_readable_login(registration, error.error_type)
+            self._wait_for_readable_login(error.error_type)
             return None
         if self._waiting_for_login:
             # The session raised until it could read the login, so it can now,
-            # whatever the exchange answered.
-            self._end_wait_for_readable_login()
+            # whatever the exchange answered. Delivery during shutdown then
+            # retries as usual.
+            self.spool.record_pending_reason(*self._own_run, None)
+            self._waiting_for_login = False
         if result == "missing":
-            if not self._warned_no_token:
-                print(NO_CREDENTIAL_MESSAGE, file=sys.stderr, flush=True)  # noqa: T201
-                self._warned_no_token = True
-            self._make_local_only(registration, LOCAL_ONLY_MISSING_CREDENTIAL)
+            self._make_local_only(
+                LOCAL_ONLY_MISSING_CREDENTIAL, message=NO_CREDENTIAL_MESSAGE
+            )
         elif result == "rejected":
-            self._make_local_only(registration, LOCAL_ONLY_REJECTED_CREDENTIAL)
+            self._make_local_only(LOCAL_ONLY_REJECTED_CREDENTIAL)
         elif result == "unsendable":
             self._make_local_only(
-                registration,
                 LOCAL_ONLY_REJECTED_CREDENTIAL,
                 message=UNSENDABLE_CREDENTIAL_MESSAGE,
             )
         elif result in _UNUSABLE_GIVEN_TOKEN_REASONS:
-            self._keep_pending(registration, _UNUSABLE_GIVEN_TOKEN_REASONS[result])
+            self._keep_pending(_UNUSABLE_GIVEN_TOKEN_REASONS[result])
         elif result != "ok":
-            self._defer_retry()
+            self._backoff.defer()
         return token
 
-    def _wait_for_readable_login(
-        self, registration: Mapping[str, Any], error_type: str
-    ) -> None:
-        """Keep the run pending while the saved login cannot be read.
+    def _wait_for_readable_login(self, error_type: str) -> None:
+        """Keep this run pending while the saved login cannot be read.
 
-        Pending, not local-only, which cannot be undone and would also apply
-        to every other pending run in the event queue file: the login exists
-        and can be repaired, and then this emitter or a later one delivers
-        the run. The login is read again after the backoff, as the exchange
-        is after an outage. The warning names only the error's type, once.
+        Pending, not local-only, which cannot be undone: the login exists and
+        can be repaired, and then this emitter delivers the run. The login is
+        read again after the backoff, as the exchange is after an outage. The
+        warning names only the error's type, once.
         """
         if not self._warned_unreadable_login:
             print(  # noqa: T201
@@ -214,85 +308,50 @@ class CollectorDelivery:
                 flush=True,
             )
             self._warned_unreadable_login = True
-        run = (str(registration["run_id"]), str(registration["producer_id"]))
-        if run not in self._waiting_for_login:
-            self.spool.record_pending_reason(*run, PENDING_HUGGINGFACE_LOGIN_UNREADABLE)
-            self._waiting_for_login.add(run)
-        self._defer_retry()
-
-    def _end_wait_for_readable_login(self) -> None:
-        """Clear the pending reason of every run that waited for the saved login.
-
-        Runs are cleared whether they are registered or not, so that delivery
-        during shutdown retries as usual.
-        """
-        for run_id, producer_id in self._waiting_for_login:
-            self.spool.record_pending_reason(run_id, producer_id, None)
-        self._waiting_for_login.clear()
-
-    def _keep_pending(self, registration: Mapping[str, Any], reason: str) -> None:
-        """Leave the run for an emitter with a credential, saying why once."""
-        if not self._given_token_unusable:
-            print(GIVEN_TOKEN_UNUSABLE_MESSAGE, file=sys.stderr, flush=True)  # noqa: T201
-            self._given_token_unusable = True
-        registration_key = _registration_key(registration)
-        if registration_key not in self._recorded_waiting:
+        if not self._waiting_for_login:
             self.spool.record_pending_reason(
-                str(registration["run_id"]), str(registration["producer_id"]), reason
+                *self._own_run, PENDING_HUGGINGFACE_LOGIN_UNREADABLE
             )
-            self._recorded_waiting.add(registration_key)
+            self._waiting_for_login = True
+        self._backoff.defer()
 
-    def _register(self, registration: Mapping[str, Any], token: str) -> bool:
-        registration_key = _registration_key(registration)
+    def _keep_pending(self, reason: str) -> None:
+        """Leave this run for an emitter with a credential, saying why once."""
+        if self._given_token_unusable:
+            return
+        print(GIVEN_TOKEN_UNUSABLE_MESSAGE, file=sys.stderr, flush=True)  # noqa: T201
+        self._given_token_unusable = True
+        self.spool.record_pending_reason(*self._own_run, reason)
+
+    def _register(self, token: str) -> bool:
+        """Register this service's run; return whether the collector accepted it."""
         try:
             status, _ = _http_post(
                 self.collector_url + RUN_REGISTRATION_PATH,
-                registration,
+                self.registration,
                 token,
             )
         except NETWORK_FAILURES:
-            self._defer_retry()
+            self._backoff.defer()
             return False
         if status == HTTPStatus.CREATED:
-            self._registered.add(registration_key)
-            self._retry_seconds = INITIAL_RETRY_SECONDS
-            # A run left by an emitter whose given token became unusable, or
-            # that could not read its saved login.
-            self.spool.record_pending_reason(
-                str(registration["run_id"]), str(registration["producer_id"]), None
-            )
+            self._registered = True
+            self._backoff.reset()
+            # An earlier service for this run may have recorded why it waited.
+            self.spool.record_pending_reason(*self._own_run, None)
             return True
         if status == HTTPStatus.UNAUTHORIZED:
             self.session.invalidate()
-        elif status in {
-            HTTPStatus.FORBIDDEN,
-            HTTPStatus.CONFLICT,
-        } or is_permanent_client_error(status):
-            self._make_local_only(registration, LOCAL_ONLY_REJECTED_REGISTRATION)
+        elif is_permanent_client_error(status):
+            self._make_local_only(LOCAL_ONLY_REJECTED_REGISTRATION)
         else:
-            self._defer_retry()
+            self._backoff.defer()
         return False
 
     def _make_local_only(
-        self,
-        registration: Mapping[str, Any],
-        reason: str,
-        *,
-        message: str = REJECTED_CREDENTIAL_MESSAGE,
+        self, reason: str, *, message: str = REJECTED_CREDENTIAL_MESSAGE
     ) -> None:
-        run_id = str(registration["run_id"])
-        producer_id = str(registration["producer_id"])
-        registration_key = _registration_key(registration)
-        self.spool.make_local_only(run_id, producer_id, reason)
-        if reason != LOCAL_ONLY_MISSING_CREDENTIAL:
-            self._warn_denied(registration_key, message)
-
-    def _defer_retry(self) -> None:
-        self._next_attempt_at = time.monotonic() + self._retry_seconds
-        self._retry_seconds = min(MAX_RETRY_SECONDS, self._retry_seconds * 2)
-
-    def _warn_denied(self, registration_key: str, message: str) -> None:
-        if registration_key in self._warned_denied:
-            return
+        """Permanently keep this service's run out of uploads, and say why."""
+        self._registered = False
+        self.spool.make_local_only(*self._own_run, reason)
         print(message, file=sys.stderr, flush=True)  # noqa: T201
-        self._warned_denied.add(registration_key)

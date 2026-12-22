@@ -80,6 +80,7 @@ class TelemetryModule:
         try:
             self.delivery = CollectorDelivery(
                 self.spool,
+                self.registration,
                 session=session,
                 # Empty settings count as unset, as configured_collector_origin
                 # treats them, so the delivery and the session agree.
@@ -168,15 +169,19 @@ class TelemetryModule:
                 )
 
     def close(self, deadline: float) -> None:
-        """Deliver queued events until ``deadline``, then close the event queue.
+        """Deliver this run's events until ``deadline``, then close the event queue.
 
         ``deadline`` is a ``time.monotonic()`` value. Delivery stops earlier when
-        nothing is left to deliver or when this emitter cannot deliver anything.
+        none of this run's events are left to deliver or when this emitter cannot
+        deliver them. Other builds' runs in the queue never use this time.
         """
         try:
             if self.delivery is not None:
-                while time.monotonic() < deadline and self.spool.has_deliverable():
-                    if not self.delivery.flush_once():
+                while time.monotonic() < deadline and self.spool.has_deliverable(
+                    str(self.registration["run_id"]),
+                    str(self.registration["producer_id"]),
+                ):
+                    if not self.delivery.flush_own_run():
                         if self.delivery.waiting_for_credential:
                             # Nothing more can be delivered from here.
                             break

@@ -164,7 +164,10 @@ class EventSpool:
             self.prune()
 
     def pending_runs(self) -> list[dict[str, Any]]:
-        """Return registrations that have events eligible for delivery."""
+        """Return registrations that have events eligible for delivery.
+
+        The run written to least recently comes first.
+        """
         statement = (
             select(TelemetryRunRecord)
             .join(TelemetryRunRecord.events)
@@ -209,12 +212,16 @@ class EventSpool:
                 run.local_only_reason = reason
                 run.updated_at = utc_now()
 
-    def has_deliverable(self) -> bool:
-        """Return whether any queued event remains eligible for delivery."""
+    def has_deliverable(self, run_id: str, producer_id: str) -> bool:
+        """Return whether one producer has a queued event eligible for delivery."""
         statement = (
             select(TelemetryEventRecord)
             .join(TelemetryEventRecord.run)
-            .where(TelemetryRunRecord.upload_state == UPLOAD_STATE_PENDING)
+            .where(
+                TelemetryEventRecord.run_id == run_id,
+                TelemetryEventRecord.producer_id == producer_id,
+                TelemetryRunRecord.upload_state == UPLOAD_STATE_PENDING,
+            )
             .limit(1)
         )
         with self._lock, self._session_factory() as session:

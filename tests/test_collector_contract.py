@@ -40,11 +40,13 @@ def live_collector():
 
     class FakeIdentityProvider:
         def authenticate(self, token, required_org):
-            assert token in {"hf_test_member", "hf_test_outsider"}
+            user_id, organizations = {
+                "hf_test_member": ("test-user", (required_org,)),
+                "hf_test_colleague": ("test-colleague", (required_org,)),
+                "hf_test_outsider": ("test-user", ()),
+            }[token]
             return HuggingFacePrincipal(
-                user_id="test-user",
-                username="fixture",
-                organizations=(required_org,) if token == "hf_test_member" else (),
+                user_id=user_id, username="fixture", organizations=organizations
             )
 
     upgrade_database(database_url)
@@ -150,7 +152,7 @@ def test_rejected_identity_never_registers_or_uploads_run(
     spool = EventSpool(tmp_path / "events.sqlite3")
     try:
         assert spool.has_pending()
-        assert not spool.has_deliverable()
+        assert spool.pending_runs() == []
     finally:
         spool.close()
 
@@ -178,14 +180,16 @@ def test_lost_ack_retries_same_event_after_restart_without_duplicates(
         return response
 
     monkeypatch.setattr(delivery_module, "_http_post", lose_ack)
-    assert not CollectorDelivery(spool, development_collector_url=address).flush_once()
+    assert not CollectorDelivery(
+        spool, run.as_registration(), development_collector_url=address
+    ).flush_once()
     assert spool.has_pending()
     spool.close()
     monkeypatch.setattr(delivery_module, "_http_post", real_post)
     reopened = EventSpool(path)
     try:
         assert CollectorDelivery(
-            reopened, development_collector_url=address
+            reopened, run.as_registration(), development_collector_url=address
         ).flush_once()
         assert not reopened.has_pending()
     finally:
@@ -195,6 +199,55 @@ def test_lost_ack_retries_same_event_after_restart_without_duplicates(
     assert [entry["event_id"] for entry in response.json()["events"]] == [
         event["event_id"]
     ]
+
+
+def test_only_the_registering_users_later_builds_deliver_a_left_run(
+    tmp_path, monkeypatch, live_collector
+):
+    """The collector takes a left run's events from its owner's service alone.
+
+    A run its own build never registered stays queued, and stays unregistered.
+    """
+    address, reader = live_collector
+    spool = EventSpool(tmp_path / "events.sqlite3")
+
+    def queue(run):
+        spool.register(run.as_registration())
+        event = {"event_type": "run", "status": "started"}
+        return spool.append(run.as_registration(), event)["event_id"]
+
+    def later_build(token):
+        monkeypatch.setenv("HF_TOKEN", token)
+        run = TelemetryRun(uuid.uuid4().hex, "UK", "contract")
+        queue(run)
+        delivery = CollectorDelivery(
+            spool, run.as_registration(), development_collector_url=address
+        )
+        for _ in range(3):
+            delivery.flush_once()
+        assert spool.batch(run.run_id, run.producer_id) == []
+
+    try:
+        unregistered = TelemetryRun(uuid.uuid4().hex, "UK", "contract")
+        registered = TelemetryRun(uuid.uuid4().hex, "UK", "contract")
+        queue(unregistered)
+        queue(registered)
+        monkeypatch.setenv("HF_TOKEN", "hf_test_member")
+        assert CollectorDelivery(
+            spool, registered.as_registration(), development_collector_url=address
+        ).flush_own_run()
+        left = queue(registered)
+
+        later_build("hf_test_colleague")
+        assert len(spool.pending_runs()) == 2
+
+        later_build("hf_test_member")
+        assert spool.pending_runs() == [unregistered.as_registration()]
+    finally:
+        spool.close()
+    document = reader.get(f"/v1/runs/{registered.run_id}").json()
+    assert left in {event["event_id"] for event in document["events"]}
+    assert reader.get(f"/v1/runs/{unregistered.run_id}").status_code == 404
 
 
 @pytest.mark.parametrize("unnamed", [False, True])
