@@ -38,6 +38,7 @@ from microcosm_emitter.submissions.planning import (
 )
 from microcosm_emitter_interface.publication import RELEASE_CHANGE
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
+from microcosm_emitter_interface.verification_reports import VERIFICATION_REPORT_ROLE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -60,9 +61,10 @@ DATASET_BUNDLE = "dataset_bundle"
 #: A release change that emitter releases before this kind existed would
 #: apply without what it needs, so it has a kind they never claim: a
 #: promotion naming its report or giving a reason (the report check, the
-#: commit description), a publication giving a reason, or a described
-#: publication that asks to make its build current (the ``releases.json``
-#: kept for its collector row). It waits for an emitter that has this kind.
+#: commit description), a publication adding a report or giving a reason
+#: (the commit description), or a described publication that asks to make
+#: its build current (the ``releases.json`` kept for its collector row). It
+#: waits for an emitter that has this kind.
 RELEASE_CHANGE_V2 = "release_change_v2"
 #: The two kinds of release-change job, which this emitter treats alike.
 RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2})
@@ -108,9 +110,15 @@ class LeaseRenewal:
 
 def release_change_kind(request: Mapping[str, Any]) -> str:
     """Return the job kind a release change's queued request is queued under."""
+    files = request.get("files")
+    adds_report = isinstance(files, list) and any(
+        isinstance(item, dict) and item.get("role") == VERIFICATION_REPORT_ROLE
+        for item in files
+    )
     needs_this_kind = (
         "verification_report_sha256" in request
         or "forced_reason" in request
+        or adds_report
         or (is_publication(request) and wants_releases_record(request))
     )
     return RELEASE_CHANGE_V2 if needs_this_kind else RELEASE_CHANGE
