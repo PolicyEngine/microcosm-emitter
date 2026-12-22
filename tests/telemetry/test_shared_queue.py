@@ -438,7 +438,120 @@ def test_a_token_about_to_expire_goes_to_this_runs_events(spool, collector) -> N
     assert queued(spool, other) == [left]
 
 
+@pytest.mark.parametrize("moment", ["pending_runs", "credential", "batch"])
+def test_an_event_saved_before_another_runs_upload_goes_first(
+    spool, collector, moment
+) -> None:
+    others = [registration("run-first"), registration("run-second")]
+    for run in others:
+        assert service(spool, run, Login("alice")).flush_own_run()
+    own, login = registration("run-own"), Login("alice")
+    delivery = service(spool, own, login)
+    assert flush(delivery)
+    for run in others:
+        append(spool, run)
+    collector.requests.clear()
+    step = login if moment == "credential" else spool
+    take_step = getattr(step, moment)
+
+    def save_an_event_first(*arguments, **options):
+        append(spool, own)  # The build's request thread writes at any moment.
+        return take_step(*arguments, **options)
+
+    with patch.object(step, moment, save_an_event_first):
+        assert not delivery.flush_another_run()
+    assert collector.requests == []
+
+    assert delivery.flush_own_run()
+    # The run that gave way is still the next one.
+    for _ in others:
+        assert flush(delivery)
+    assert [path.split("/")[3] for _, path in collector.requests] == [
+        "run-own",
+        "run-first",
+        "run-second",
+    ]
+
+
+def test_an_event_saved_during_another_runs_upload_follows_it(
+    spool, collector, monkeypatch
+) -> None:
+    other, own = registration("run-other"), registration("run-own")
+    assert service(spool, other, Login("alice")).flush_own_run()
+    delivery = service(spool, own, Login("alice"))
+    assert flush(delivery)
+    append(spool, other)
+    collector.requests.clear()
+
+    def post(url, payload, token, *, timeout=5.0):
+        if "run-other" in url:
+            append(spool, own)
+        return collector.post(url, payload, token, timeout=timeout)
+
+    monkeypatch.setattr(collector_module, "_http_post", post)
+    assert flush(delivery)
+
+    # So such a pass sends two batches.
+    assert [path.split("/")[3] for _, path in collector.requests] == [
+        "run-other",
+        "run-own",
+    ]
+    assert queued(spool, own) == queued(spool, other) == []
+
+
+def test_other_runs_wait_for_this_runs_retry_delay(spool, collector, clock) -> None:
+    other, own = registration("run-other"), registration("run-own")
+    others_service = service(spool, other, Login("alice"))
+    assert others_service.flush_own_run()
+    delivery = service(spool, own, Login("alice"))
+    assert flush(delivery)
+    append(spool, own)
+    collector.outage = 429
+    for _ in range(2):
+        clock[0] += 100.0
+        assert not flush(delivery)
+    collector.outage = None
+    # Another build's service delivers this run's event before the retry is due.
+    assert others_service.flush_another_run()
+    assert queued(spool, own) == []
+    left = append(spool, other)
+    collector.requests.clear()
+
+    assert not flush(delivery)
+    assert collector.requests == []
+    clock[0] += 100.0
+    assert flush(delivery)
+    assert left in collector.events
+
+
+def test_a_repaired_login_clears_the_reason_even_if_another_run_goes_next(
+    spool, collector, clock
+) -> None:
+    other, own = registration("run-other"), registration("run-own")
+    others_service = service(spool, other, Login("alice"))
+    assert others_service.flush_own_run()
+    login = Login("alice")
+    delivery = service(spool, own, login)
+    assert flush(delivery)
+    append(spool, own)
+    login.answer = "unreadable"
+    assert not flush(delivery)
+    assert row(spool, own)[2] == "huggingface_login_unreadable"
+    assert delivery.waiting_for_credential
+    # Another build's service delivers this run's event.
+    assert others_service.flush_another_run()
+    append(spool, other)
+
+    login.answer = "ok"
+    clock[0] += 100.0
+    assert delivery.flush_another_run()
+
+    assert row(spool, own)[2] is None
+    assert not delivery.waiting_for_credential
+
+
 def test_an_outage_costs_one_request_a_pass(spool, collector, clock) -> None:
+    """An event saved during another run's upload makes it two, as shown above."""
     other, own = registration("run-other"), registration("run-own")
     assert service(spool, other, Login("alice")).flush_own_run()
     delivery = service(spool, own, Login("alice"))
@@ -535,15 +648,20 @@ def test_a_failed_login_does_not_cost_a_run_its_turn(spool, collector, clock) ->
     assert flush(delivery)
 
     # The 401 drops the token, and the next pass fails to get another.
+    tried = []
     for answer in ("ok", "unavailable", "ok"):
         clock[0] += 100.0
         login.answer = answer
+        collector.requests.clear()
+        reads = login.reads
         flush(delivery)
+        assert login.reads == reads + 1
+        tried.append([path.split("/")[3] for _, path in collector.requests])
         if answer == "unavailable":
-            reads = login.reads
             assert not flush(delivery)
-            assert login.reads == reads  # The login is asked again after a delay.
+            assert login.reads == reads + 1  # Asked again only after a delay.
 
+    assert tried == [["run-refused"], [], ["run-next"]]
     assert queued(spool, waiting) == []
 
 

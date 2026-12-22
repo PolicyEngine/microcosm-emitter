@@ -169,13 +169,16 @@ class CollectorDelivery:
 
         Only a service whose own run is registered, and not refused since, does
         so: the collector accepts its login. This run's events go first, as a
-        given token may expire before both are sent, so other runs wait while
-        this one has any. The collector accepts the events only from the user who
-        registered the run. The other run's record is never changed, whatever the
-        answer: its state and the reason it waits belong to its own service.
+        given token may expire before both are sent: no batch of another run is
+        sent while this one has any, or while a failure delays this one. An event
+        saved once another run's batch is on its way waits for that batch. The
+        collector accepts the events only from the user who registered the run.
+        The other run's record is never changed, whatever the answer: its state
+        and the reason it waits belong to its own service.
         """
         if (
             not self._registered
+            or not self._backoff.ready()
             or not self._other_runs_backoff.ready()
             or self.spool.has_deliverable(*self._own_run)
         ):
@@ -183,18 +186,10 @@ class CollectorDelivery:
         self._update_line()
         if not self._other_runs:
             return False
-        try:
-            _, token = self.session.credential()
-        except UnreadableLoginError:
-            token = None
+        token = self._token_for_another_run()
         if token is None:
-            self._other_runs_backoff.defer()
             return False
-        # Only now does the run take its turn: without a login it keeps its place.
-        run = self._other_runs.pop(0)
-        # Read after the login, which can take a while: the run's own service
-        # may have made it local-only in the meantime.
-        events = self.spool.batch(*run, deliverable_only=True)
+        run, events = self._take_turn()
         if not events:
             return False
         status = self._post_events(run, events, token)
@@ -210,6 +205,35 @@ class CollectorDelivery:
         else:
             self._other_runs_backoff.defer()
         return False
+
+    def _token_for_another_run(self) -> str | None:
+        """Return the token, or ``None`` and wait before asking again."""
+        try:
+            _, token = self.session.credential()
+        except UnreadableLoginError:
+            token = None
+        else:
+            self._stop_waiting_for_login()
+        if token is None:
+            self._other_runs_backoff.defer()
+        return token
+
+    def _take_turn(self) -> tuple[_RunKey, list[dict[str, Any]]]:
+        """Return the next other run and its batch, which may be empty.
+
+        Called with a token in hand. The run leaves the line, unless this
+        service's run has events by now: then the batch is empty and the other
+        run keeps its place.
+        """
+        run = self._other_runs[0]
+        # Read after the login, which can take a while: the run's own service
+        # may have made it local-only in the meantime.
+        events = self.spool.batch(*run, deliverable_only=True)
+        # Asked again last, as this build saves events at any moment.
+        if self.spool.has_deliverable(*self._own_run):
+            return run, []
+        self._other_runs.pop(0)
+        return run, events
 
     def _update_line(self) -> None:
         """Bring the line of other runs up to date with the queue.
@@ -277,12 +301,7 @@ class CollectorDelivery:
         except UnreadableLoginError as error:
             self._wait_for_readable_login(error.error_type)
             return None
-        if self._waiting_for_login:
-            # The session raised until it could read the login, so it can now,
-            # whatever the exchange answered. Delivery during shutdown then
-            # retries as usual.
-            self.spool.record_pending_reason(*self._own_run, None)
-            self._waiting_for_login = False
+        self._stop_waiting_for_login()
         if result == "missing":
             self._make_local_only(
                 LOCAL_ONLY_MISSING_CREDENTIAL, message=NO_CREDENTIAL_MESSAGE
@@ -299,6 +318,16 @@ class CollectorDelivery:
         elif result != "ok":
             self._backoff.defer()
         return token
+
+    def _stop_waiting_for_login(self) -> None:
+        """Clear the reason this run waited, once the saved login can be read.
+
+        The session raises until it can read the login, so any answer from it
+        means that it can. Delivery during shutdown then retries as usual.
+        """
+        if self._waiting_for_login:
+            self.spool.record_pending_reason(*self._own_run, None)
+            self._waiting_for_login = False
 
     def _wait_for_readable_login(self, error_type: str) -> None:
         """Keep this run pending while the saved login cannot be read.
