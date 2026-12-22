@@ -433,3 +433,67 @@ def test_a_deletion_without_a_credential_stays_pending(hugging_face_module):
     controls.clock.advance(2)
     cycle(controls)
     assert receipt_of(controls, request.handover_id())["status"] == "deleted"
+
+
+def test_a_deletion_whose_commit_answer_was_lost_is_already_absent(
+    hugging_face_module,
+):
+    # The commit lands, but its answer is lost: the retry finds the folder
+    # empty, so the receipt is already_absent and names no commit.
+    controls = hugging_face_module
+    write_bundle(controls)
+    before = head(controls)
+    controls.hub.fail_after_next_commit(FakeHubHTTPError(503))
+    request = DeleteStagedBundle(repository=PRIVATE_REPOSITORY, run_id="uk-run-1")
+    hand_over(controls, request)
+    cycle(controls)
+    (deletion_commit,) = commits_since(controls, before.oid)
+    receipt = receipt_of(controls, request.handover_id())
+    assert (receipt["status"], receipt["error_code"]) == ("pending", "UPLOAD_FAILED")
+
+    controls.clock.advance(11)
+    cycle(controls)
+    receipt = receipt_of(controls, request.handover_id())
+    assert receipt == {
+        "handover_id": request.handover_id(),
+        "status": "already_absent",
+        "error_code": None,
+        "attempts": 2,
+        "repository": PRIVATE_REPOSITORY,
+        "folder": "staged/uk-run-1",
+        "revision": None,
+        "deleted_files": 0,
+    }
+    assert head(controls) == deletion_commit
+    assert len(create_commit_calls(controls)) == 1
+
+
+def test_a_queued_deletion_that_cannot_be_read_back_fails(hugging_face_module):
+    # A queued request that no longer passes the rules (here, a row whose
+    # prefix was changed to releases) is never delivered.
+    controls = hugging_face_module
+    write_bundle(controls, "releases/uk-run-1")
+    before = head(controls)
+    request = {
+        **DeleteStagedBundle(
+            repository=PRIVATE_REPOSITORY, run_id="uk-run-1"
+        ).message(),
+        "prefix": "releases",
+    }
+    controls.module.queue.enqueue_job(
+        handover_id="queued-deletion",
+        kind=STAGED_BUNDLE_DELETION,
+        target=PRIVATE_REPOSITORY,
+        request=request,
+        receipt={"handover_id": "queued-deletion", "status": "pending"},
+        now=controls.module.clock(),
+    )
+    cycle(controls)
+    receipt = receipt_of(controls, "queued-deletion")
+    assert (receipt["status"], receipt["error_code"], receipt["attempts"]) == (
+        "failed",
+        "INVALID_REQUEST",
+        1,
+    )
+    assert head(controls) == before
+    assert create_commit_calls(controls) == []

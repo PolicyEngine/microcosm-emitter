@@ -86,13 +86,15 @@ def deletion_receipt(
 def delete_staged_bundle(
     repository: DatasetRepository, request: DeleteStagedBundle
 ) -> DeletionOutcome:
-    """Delete the bundle's folder once, or report why not; Hub failures never raise.
+    """Delete the bundle's folder once, or report why not; ``HUB_ERRORS`` never raise.
 
     Each attempt reads the head and its file list. A folder with no file is
     ``already_absent``, and one without the inventory file is ``refused`` with
     ``NOT_A_STAGED_BUNDLE``; otherwise every file under the folder is deleted
     in one commit with ``parent_commit`` set to that head. If another commit
-    lands first, the attempt starts again from the new head.
+    lands first, the attempt starts again from the new head. A retry after
+    this deletion's own commit landed but its answer was lost finds the
+    folder empty, so it too is ``already_absent``, with no commit.
     """
     folder = request.folder
     inventory = f"{folder}/{request.inventory_name}"

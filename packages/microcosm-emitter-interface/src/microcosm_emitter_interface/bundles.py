@@ -334,13 +334,17 @@ class StagedBundleDeletionReceipt(TypedDict):
 
     ``deleted`` (with the deletion commit in ``revision`` and the number of
     files it deleted in ``deleted_files``), ``already_absent`` (the folder
-    held no file, so nothing was committed), ``refused`` and ``failed`` are
-    final. ``refused`` with ``INVALID_REQUEST`` or
+    held no file when the attempt read it, so that attempt committed
+    nothing), ``refused`` and ``failed`` are final. ``already_absent`` also
+    follows this deletion's own commit when the commit landed but its answer
+    was lost: ``revision`` is then ``None``. ``refused`` with
+    ``INVALID_REQUEST``, ``UNSUPPORTED_PROTOCOL_VERSION`` or
     ``BUNDLE_HAND_OVER_PENDING`` (a bundle for the same folder is still being
     handed over on this machine) was never queued; ``refused`` with
     ``NOT_A_STAGED_BUNDLE`` means the folder holds no inventory file of the
     given name, and nothing was deleted. ``failed`` with ``INVALID_REQUEST``
-    is a queued request the emitter could not read back. While ``pending``,
+    or ``UNSUPPORTED_PROTOCOL_VERSION`` is a queued request the emitter could
+    not read back. While ``pending``,
     ``error_code`` holds the last attempt's failure:
     ``REPOSITORY_UNAVAILABLE``, ``UPLOAD_FAILED`` or ``CREDENTIAL_MISSING``.
     """

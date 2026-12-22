@@ -159,6 +159,8 @@ def test_hand_over_codes_and_limits_are_defined_once():
         "PRESERVED_BYTES_CHANGED",
         "RELEASE_CHANGE",
         "STAGED_BUNDLE_DELETION",
+        "NOT_A_STAGED_BUNDLE",
+        "BUNDLE_HAND_OVER_PENDING",
         # The exit codes of `telemetry-token` and `status`, which the
         # interface's command calls read.
         "EXIT_MISSING_CREDENTIAL",
