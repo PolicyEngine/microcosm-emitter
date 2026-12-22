@@ -73,7 +73,7 @@ def telemetry_smoke() -> None:
     assert current_database_revision(path) == "20261008_02"
     spool = EventSpool(path)
     try:
-        assert not spool.has_deliverable()
+        assert spool.pending_runs() == []
         # Completing the run ends the stage the build left open.
         assert [
             event["sequence"] for event in spool.batch(run.run_id, run.producer_id)

@@ -37,13 +37,13 @@ class RunStatus(TypedDict):
     """One producer's run in the event queue file, as `status` prints it.
 
     ``reason`` is the run's ``local_only_reason``: why a ``local_only`` run is
-    excluded from upload, or why a ``pending`` one waits, such as an expired
-    collector token. ``undelivered_events`` counts the run's events the file
-    still holds. The emitter deletes an event once the collector acknowledges
-    it, and its pruning also deletes events that were never delivered: those
-    older than the 7-day retention, and the oldest beyond the 100 MiB limit.
-    So 0 means the file holds none of the run's events, not that every event
-    was delivered.
+    excluded from upload, or why a ``pending`` one last waited, such as an
+    expired collector token. Only the run's own emitter records or clears it.
+    ``undelivered_events`` counts the run's events the file still holds. The
+    emitter deletes an event once the collector acknowledges it, and its pruning
+    also deletes events that were never delivered: those older than the 7-day
+    retention, and the oldest beyond the 100 MiB limit. So 0 means the file
+    holds none of the run's events, not that every event was delivered.
     """
 
     run_id: str

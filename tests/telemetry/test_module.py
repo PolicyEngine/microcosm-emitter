@@ -220,7 +220,7 @@ def test_close_does_not_wait_for_a_given_token_that_expired(tmp_path, monkeypatc
 
 
 def test_module_close_disposes_database_when_delivery_fails(module):
-    module.delivery.flush_once.side_effect = OSError("network")
+    module.delivery.flush_own_run.side_effect = OSError("network")
     module.spool.close = Mock(wraps=module.spool.close)
     with pytest.raises(OSError, match=r"^network$"):
         module.close(time.monotonic() + 1)

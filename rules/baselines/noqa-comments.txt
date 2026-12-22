@@ -114,7 +114,6 @@ src/microcosm_emitter/telemetry/client.py: T201
 src/microcosm_emitter/telemetry/service/collector.py: T201
 src/microcosm_emitter/telemetry/service/collector.py: T201
 src/microcosm_emitter/telemetry/service/collector.py: T201
-src/microcosm_emitter/telemetry/service/collector.py: T201
 src/microcosm_emitter/telemetry/service/sanitization.py: TRY004
 tests/host/test_multiple_modules.py: BLE001
 tests/host/test_multiple_modules.py: BLE001
