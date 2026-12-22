@@ -15,7 +15,11 @@ release's current build after the change. Its collector row is queued before
 its Hugging Face row, so that row finds it and keeps that file for it; until
 the Hugging Face row is queued, the collector row waits, for at most as long
 as a release change may stay pending. A change that leaves the release no
-current build sends nothing (``NO_CURRENT_BUILD``).
+current build sends nothing (``NO_CURRENT_BUILD``). A publication that asks
+to make its build current is queued the same way, and adds a
+``releases-record`` submission naming its build to its others when the
+Hugging Face row kept the ``releases.json`` of its commit, which it does only
+when that commit made the build current.
 
 Accepted submissions stay in the queue, ``awaiting_final_status``, and their
 status is checked with the same row's leases, attempts and retries: the
@@ -59,9 +63,11 @@ from microcosm_emitter.submissions.client import (
 )
 from microcosm_emitter.submissions.planning import (
     MAX_FOLDER_CHARACTERS,
+    RELEASES_RECORD_KIND,
     PlannedSubmission,
     is_publication,
     is_record_change,
+    makes_current,
     planned_releases_record,
     planned_submissions,
     submission_folder,
@@ -108,7 +114,9 @@ NO_CURRENT_BUILD: Final = "NO_CURRENT_BUILD"
 #: A promotion or withdrawal landed without the ``releases.json`` it wrote
 #: being kept for its collector row: an emitter release that keeps none
 #: landed it from a shared hand-over database, or it landed while
-#: submissions were off and was handed over again with them on.
+#: submissions were off and was handed over again with them on. For a
+#: publication that made its build current, the ``releases-record``
+#: submission alone fails with it; its other submissions go on.
 RELEASES_RECORD_MISSING: Final = "RELEASES_RECORD_MISSING"
 #: Collector submissions are switched on, but the module refused its collector
 #: settings or the given-token variables, so nothing is queued for the
@@ -354,10 +362,18 @@ class CollectorSubmissionDelivery:
         publication's ``commit``, which is the commit that added the build's
         folder even when the writer found the build already published.
         ``(None, code)`` when it never will, and ``(None, None)`` while it is
-        still pending.
+        still pending. A publication that asks to make its build current has
+        its collector row queued first, so a missing Hugging Face row is
+        waited for until the change would have expired.
         """
         landed = self.queue.job_receipt(job.handover_id)
         publication = is_publication(job.request)
+        if (
+            landed is None
+            and makes_current(job.request)
+            and self.clock() - job.created_at <= RELEASE_CHANGE_EXPIRY_SECONDS
+        ):
+            return None, None
         if landed is None or landed.get("status") in NOT_STAGED_STATUSES:
             return None, (
                 NOT_PUBLISHED_ON_HUGGING_FACE
@@ -397,7 +413,50 @@ class CollectorSubmissionDelivery:
             self._advance(planned, earlier.get(planned.kind), waits)
             for planned in planned_submissions(job.request, revision, job.files)
         ]
+        if makes_current(job.request):
+            results.extend(
+                self._publication_releases_record(job, revision, earlier, waits)
+            )
         return self._result(results, waits)
+
+    def _publication_releases_record(
+        self,
+        job: ClaimedJob,
+        commit: str,
+        earlier: Mapping[str, Mapping[str, Any]],
+        waits: list[float],
+    ) -> list[dict[str, Any]]:
+        """Submit the ``releases.json`` of a publication that made its build current.
+
+        The Hugging Face row keeps the file only when the publication's
+        commit, or, for a build found already published, the commit that
+        added its folder, made the build current; ``commit`` is that commit.
+        Without the file the publication sends none: it was overtaken by a
+        newer change to ``current``, or, when its receipt names its build as
+        current, it landed without the file being kept, which the
+        submission's entry records as ``RELEASES_RECORD_MISSING``.
+        """
+        build = job.request["build"]
+        record = self.queue.copied_files(job.handover_id).get(RELEASES_RECORD_PATH)
+        if record is None:
+            landed = self.queue.job_receipt(job.handover_id) or {}
+            if landed.get("current") != build:
+                return []
+            return [
+                {
+                    "kind": RELEASES_RECORD_KIND,
+                    "status": "failed",
+                    "error_code": RELEASES_RECORD_MISSING,
+                    "submission_id": None,
+                    "collector_status": None,
+                    "rejection": None,
+                    "receipt": None,
+                    "status_checks": 0,
+                    "awaiting_final_status_since": None,
+                }
+            ]
+        planned = planned_releases_record(job.request, commit, build, record)
+        return [self._advance(planned, earlier.get(planned.kind), waits)]
 
     def _attempt_releases_record(self, job: ClaimedJob) -> AttemptResult:
         """Submit a promotion's or withdrawal's ``releases.json`` once it landed."""

@@ -408,7 +408,11 @@ def test_a_forced_reason_of_the_longest_length_is_kept_unchanged():
     assert check_forced_reason(longest) is longest
 
 
-@pytest.mark.parametrize("digest", ["A" * 64, "0" * 63, "", 64])
+@pytest.mark.parametrize(
+    "digest",
+    ["A" * 64, "0" * 63, "", 64],
+    ids=["uppercase", "too-short", "empty", "not-a-string"],
+)
 def test_a_promotion_names_its_report_by_a_lowercase_sha256(digest):
     with pytest.raises(
         ValueError,

@@ -39,11 +39,21 @@ from microcosm_emitter_interface.staging import (
 )
 from microcosm_emitter_interface.submissions import CollectorProvenance
 from microcosm_emitter_interface.telemetry import TelemetryRun, TelemetrySettings
+from microcosm_emitter_interface.verification_reports import (
+    MAX_FORCED_REASON_CHARACTERS,
+    VERIFICATION_REPORT_FILE_NAME,
+    VERIFICATION_REPORT_ROLE,
+    check_forced_reason,
+    report_path,
+)
 
 __all__ = [
     "COMMAND_ENVIRONMENT_VARIABLE",
     "DEFAULT_COMMAND",
+    "MAX_FORCED_REASON_CHARACTERS",
     "PROTOCOL_VERSION",
+    "VERIFICATION_REPORT_FILE_NAME",
+    "VERIFICATION_REPORT_ROLE",
     "BundleFile",
     "CollectorProvenance",
     "CommandFailure",
@@ -65,9 +75,11 @@ __all__ = [
     "TelemetrySettings",
     "TelemetryToken",
     "WithdrawBuild",
+    "check_forced_reason",
     "default_handover_database_path",
     "default_spool_path",
     "emitter_status",
     "emitter_version",
+    "report_path",
     "telemetry_token",
 ]

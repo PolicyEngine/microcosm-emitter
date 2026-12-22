@@ -1,0 +1,53 @@
+{
+  "protocol_version": 1,
+  "module": "huggingface",
+  "kind": "query",
+  "sequence": 16,
+  "files": {
+    "dataset.h5": "synthetic rows",
+    "calibration_diagnostics.json": "{\"schema_version\":8}",
+    "verification_report.json": "{\"kind\":\"verification_report\"}",
+    "staged_manifest.json": "{\"files\":{}}"
+  },
+  "body": {
+    "protocol_version": 1,
+    "command": "stage_dataset_bundle",
+    "repository": "policyengine/fixture-private",
+    "run_id": "fixture-run-reported",
+    "prefix": "staged",
+    "files": [
+      {
+        "name": "dataset.h5",
+        "role": "dataset",
+        "local_path": "{directory}/dataset.h5",
+        "sha256": "5cc590aa15e97595e13963c72aea8d3fbe65fbf5dd5f8fc690ee479f73d45548",
+        "bytes": 14
+      },
+      {
+        "name": "calibration_diagnostics.json",
+        "role": "calibration_diagnostics",
+        "local_path": "{directory}/calibration_diagnostics.json",
+        "sha256": "2300b80de59210bc04c40b1aade68e7b5fc265901dbc9af4e9f506c0bcc36e7c",
+        "bytes": 20
+      },
+      {
+        "name": "verification_report.json",
+        "role": "verification_report",
+        "local_path": "{directory}/verification_report.json",
+        "sha256": "bd3ba542519766a77754c2da128f62ca06cde025ec92632edb80e92acba9505b",
+        "bytes": 30
+      },
+      {
+        "name": "staged_manifest.json",
+        "role": "staged_manifest",
+        "local_path": "{directory}/staged_manifest.json",
+        "sha256": "aae5a71db7cd42382ef749f87ca847684d9d4a517cc8235f53ea31bd492c3577",
+        "bytes": 12
+      }
+    ],
+    "commit_message": null
+  },
+  "response_keys": [
+    "receipt"
+  ]
+}

@@ -85,6 +85,11 @@ from microcosm_emitter.huggingface.service.hub import (
     add_operation,
     is_parent_conflict,
 )
+from microcosm_emitter.huggingface.service.promotion_reports import (
+    commit_description,
+    named_report_violations,
+    record_making_current,
+)
 from microcosm_emitter.huggingface.service.queue import sha256_file
 from microcosm_emitter_interface.publication import (
     PromoteBuild,
@@ -174,9 +179,9 @@ class ReleaseOutcome:
     in ``releases.json`` once the change was applied (or found applied), or
     ``None`` when the release has no current build. ``record`` is the
     ``releases.json`` at ``commit`` when the writer wrote it there, or found
-    it already as the change would write it (see ``_found_unchanged``); it
-    is ``None`` for a publication of a build found already published, and on
-    every other status.
+    it already as the change would write it (see ``_found_unchanged``); for
+    a publication, only when that file names its build as current (see
+    ``_already_published``). It is ``None`` on every other status.
     """
 
     status: ReleaseStatus
@@ -578,9 +583,7 @@ def _checked_record(
         return _refused_for(error.violations)
     added_paths = [*write.new_files, RELEASES_RECORD_PATH]
     try:
-        violations = _commit_violations(
-            repository, state, after, added_paths, write.new_files
-        )
+        violations = _commit_violations(repository, write, state, after, added_paths)
     # Any failure while the checks read files leaves the change pending for a retry.
     except Exception:  # noqa: BLE001
         return _pending(REPOSITORY_UNAVAILABLE)
@@ -617,15 +620,15 @@ def _changed_record(
 
 def _commit_violations(
     repository: DatasetRepository,
+    write: _ReleaseWrite,
     state: _HeadState,
     after: ReleasesRecord,
     added_paths: list[str],
-    new_files: Mapping[str, Path],
 ) -> list[Violation]:
-    """Run the shared checks on the commit that would write ``after``."""
+    """Run the shared checks, and a promotion's report check, on the commit."""
 
     def read_file(path: str, revision: str = state.head) -> bytes:
-        local = new_files.get(path)
+        local = write.new_files.get(path)
         if local is not None:
             return local.read_bytes()
         return repository.download(path, revision=revision)
@@ -640,6 +643,9 @@ def _commit_violations(
             after=after,
         ),
         *check_repository(after, [*state.files, *added_paths], read_file),
+        *named_report_violations(
+            write.change, files_at_head=state.files, read_file=read_file
+        ),
     ]
 
 
@@ -679,7 +685,10 @@ def _commit_release_record(
     )
     try:
         commit = repository.commit(
-            operations, message=message, parent_commit=state.head
+            operations,
+            message=message,
+            parent_commit=state.head,
+            description=commit_description(change),
         )
     # A failed commit is tried again after a parent conflict, and otherwise
     # leaves the change pending for a retry.
@@ -687,18 +696,15 @@ def _commit_release_record(
         if is_parent_conflict(error):
             return None
         return _pending(UPLOAD_FAILED)
-    note = (
-        _not_made_current(change, after)
-        if order.overtaken and isinstance(change, PublishRelease)
-        else None
-    )
+    publication = isinstance(change, PublishRelease)
+    note = _not_made_current(change, after) if order.overtaken and publication else None
     return ReleaseOutcome(
         "published",
         message=note,
         commit=commit,
         committed=True,
         current=current,
-        record=record,
+        record=None if publication and current != change.build else record,
     )
 
 
@@ -742,7 +748,9 @@ def _already_published(
     added the build's folder (a build folder is never rewritten, so it last
     changed the manifest). A publication with collector provenance, whose
     submissions name that commit, stays pending until the Hub reports it;
-    one without provenance reports the head instead, as before.
+    one without provenance reports the head instead, as before. Its
+    ``record`` is the ``releases.json`` at that commit if that made the build
+    current, whatever the head names now (``record_making_current``).
     """
     release, build = change.release, change.build
     entry = record.releases.get(release)
@@ -758,8 +766,9 @@ def _already_published(
             local_manifest.read_bytes()
         )
         commit = repository.last_commit(manifest_path) if same else None
-    # Any failure reading either manifest or the commit leaves the change
-    # pending for a retry.
+        made_current = record_making_current(repository, change, commit)
+    # Any failure reading either manifest, the commit or its releases.json
+    # leaves the change pending for a retry.
     except Exception:  # noqa: BLE001
         return _pending(REPOSITORY_UNAVAILABLE)
     if not same:
@@ -777,5 +786,9 @@ def _already_published(
             f"build is {entry.current}."
         )
     return ReleaseOutcome(
-        "published", message=message, commit=commit, current=entry.current
+        "published",
+        message=message,
+        commit=commit,
+        current=entry.current,
+        record=made_current,
     )

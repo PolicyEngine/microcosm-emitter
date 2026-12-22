@@ -24,12 +24,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
 from microcosm_emitter_interface.identifiers import (
+    _SHA256,
     bare_file_name,
     repository_identifier,
     repository_prefix,
@@ -38,6 +38,7 @@ from microcosm_emitter_interface.identifiers import (
 )
 from microcosm_emitter_interface.protocol import PROTOCOL_VERSION
 from microcosm_emitter_interface.submissions import CollectorProvenance
+from microcosm_emitter_interface.verification_reports import check_report_files
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,7 +56,6 @@ SIDECAR_ROLES: Final = frozenset(
 #: Roles of outputs readers look for by role rather than by file name.
 DATASET_ROLE: Final = "dataset"
 CALIBRATION_DIAGNOSTICS_ROLE: Final = "calibration_diagnostics"
-_SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ class BundleFile:
 
     Every role other than the sidecar roles (``staged_manifest``,
     ``build_manifest``, ``checksums``) marks an output, for example
-    ``dataset`` or ``calibration_diagnostics``.
+    ``dataset``, ``calibration_diagnostics`` or ``verification_report``.
     """
 
     name: str
@@ -94,7 +94,9 @@ def check_bundle_files(files: Sequence[BundleFile]) -> None:
 
     Each name appears once, exactly one file has the role ``staged_manifest``,
     at most one each has ``build_manifest`` and ``checksums``, and at least one
-    file has another role, which marks an output.
+    file has another role, which marks an output. At most one file has the
+    role ``verification_report``, and it is named ``verification_report.json``;
+    it is an output, uploaded and compared with the others.
     """
     names = [item.name for item in files]
     if len(set(names)) != len(names):
@@ -111,6 +113,7 @@ def check_bundle_files(files: Sequence[BundleFile]) -> None:
     if all(role in SIDECAR_ROLES for role in roles):
         error_message = "A bundle has at least one output file."
         raise ValueError(error_message)
+    check_report_files(files, holder="bundle")
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,8 @@ files it names: this only selects files by the roles the hand-over names and
 maps them to the collector contract's roles; it never reads or interprets
 file contents. A promotion or withdrawal gives one ``releases-record``
 submission of the ``releases.json`` its commit wrote, naming the build that
-is current after the change.
+is current after the change. So does a publication whose commit made its
+build current, besides its other submissions.
 """
 
 from __future__ import annotations
@@ -109,13 +110,23 @@ def is_record_change(request: Mapping[str, Any]) -> bool:
     return request.get("command") in RECORD_CHANGE_COMMANDS
 
 
-def wants_releases_record(request: Mapping[str, Any]) -> bool:
-    """Whether a hand-over is a promotion or withdrawal that describes its build.
+def makes_current(request: Mapping[str, Any]) -> bool:
+    """Whether a hand-over is a publication that asks to make its build current."""
+    return is_publication(request) and request.get("make_current") is True
 
-    Such a hand-over is submitted as a ``releases-record`` once it lands, so
-    the ``releases.json`` its commit wrote is kept for its collector row.
+
+def wants_releases_record(request: Mapping[str, Any]) -> bool:
+    """Whether a hand-over describes its build and may change ``current``.
+
+    That is a promotion or withdrawal, or a publication that asks to make its
+    build current, with collector provenance. Such a hand-over is submitted
+    as a ``releases-record`` once it lands (a publication only if its commit
+    made its build current), so the ``releases.json`` its commit wrote is
+    kept for its collector row, which is queued before its Hugging Face row.
     """
-    return is_record_change(request) and isinstance(request.get("collector"), Mapping)
+    return (is_record_change(request) or makes_current(request)) and isinstance(
+        request.get("collector"), Mapping
+    )
 
 
 def submission_folder(request: Mapping[str, Any]) -> str:
@@ -132,9 +143,11 @@ def submission_folder(request: Mapping[str, Any]) -> str:
 def wants_collector_submission(request: Mapping[str, Any]) -> bool:
     """Whether a hand-over describes its build and gives the collector a submission.
 
-    A bundle or publication must name files the collector takes; a described
-    promotion or withdrawal always gives a ``releases-record`` submission
-    unless it leaves no current build, which is known only once it lands.
+    A bundle or publication must name files the collector takes, unless it is
+    a publication that asks to make its build current; a described promotion
+    or withdrawal always gives a ``releases-record`` submission unless it
+    leaves no current build, which is known only once it lands, as whether
+    such a publication made its build current is.
     """
     if wants_releases_record(request):
         return True
@@ -218,15 +231,17 @@ def planned_submissions(
 def planned_releases_record(
     request: Mapping[str, Any], commit: str, current: str, record: bytes
 ) -> PlannedSubmission:
-    """Plan the ``releases-record`` submission of a promotion or withdrawal.
+    """Plan the ``releases-record`` submission of a change to ``releases.json``.
 
-    ``commit`` is the commit the change landed with, ``current`` the release's
-    current build after it, and ``record`` the ``releases.json`` at that
-    commit. The collector requires the folder ``releases/<release>/<build_id>``
-    of the build made current, so the submission names ``current``, which
-    for a withdrawal is not the withdrawn build. A promotion or withdrawal
-    names no telemetry run, so the build ID is the run ID, as for
-    publications. The country and ``licensed_data`` are the provenance's.
+    The change is a promotion, a withdrawal, or a publication that made its
+    build current. ``commit`` is the commit the change landed with, ``current``
+    the release's current build after it, and ``record`` the
+    ``releases.json`` at that commit. The collector requires the folder
+    ``releases/<release>/<build_id>`` of the build made current, so the
+    submission names ``current``, which for a withdrawal is not the withdrawn
+    build. A release change names no telemetry run, so the build ID is the
+    run ID, as for publications' other submissions. The country and
+    ``licensed_data`` are the provenance's.
     """
     collector = request["collector"]
     release = request["release"]

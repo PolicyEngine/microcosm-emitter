@@ -782,7 +782,7 @@ def test_a_publication_made_current_without_its_kept_releases_json_reports_it(
     queue = controls.module.queue
     job = queue.claim_job(PRIVATE_REPOSITORY, now=controls.clock(), lease_seconds=120)
     assert job is not None
-    head = controls.hub.commits(PRIVATE_REPOSITORY)[-1].oid
+    head = controls.hub.repositories[PRIVATE_REPOSITORY].head.oid
     queue.finish_job(
         job,
         receipt={
