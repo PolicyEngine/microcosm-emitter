@@ -65,16 +65,17 @@ LOCAL_ONLY_REJECTED_COLLECTOR_AUTHORIZATION: Final = "collector_authorization_re
 LOCAL_ONLY_PRE_ELIGIBILITY: Final = "created_before_upload_eligibility"
 # Why a pending run waits: the collector token this emitter was given has
 # expired or was refused (401), and cannot be renewed where it is used. The
-# run stays pending, so an emitter with a Hugging Face login delivers it later.
+# run stays pending. If the collector had registered it, a later build's emitter
+# with a Hugging Face login of the same user delivers it.
 # Stored in the run's `local_only_reason` column, which the spool database
-# already has; a successful registration clears it. These are reason codes,
+# already has; a registration or an accepted batch clears it. These are codes,
 # not secrets.
 PENDING_GIVEN_TOKEN_EXPIRED: Final = "collector_token_expired"  # noqa: S105
 PENDING_GIVEN_TOKEN_REJECTED: Final = "collector_token_rejected"  # noqa: S105
 # Why a pending run waits: the login saved by `hf auth login` could not be read,
 # such as a file this user may not read, and neither HF_TOKEN nor
 # HUGGINGFACE_TOKEN is set. The login exists and can be repaired, so the run
-# stays pending for this emitter, or a later one, to deliver once it can be read.
+# stays pending for this emitter to deliver once it can be read.
 PENDING_HUGGINGFACE_LOGIN_UNREADABLE: Final = "huggingface_login_unreadable"
 
 NO_CREDENTIAL_MESSAGE: Final = (
@@ -85,8 +86,8 @@ NO_CREDENTIAL_MESSAGE: Final = (
 UNREADABLE_LOGIN_WAITING_MESSAGE: Final = (
     "Microcosm telemetry is waiting: the Hugging Face login saved by `hf auth "
     "login` could not be read ({error_type}), and neither HF_TOKEN nor "
-    "HUGGINGFACE_TOKEN is set. Queued events stay pending, and are delivered once "
-    "the login can be read. The dataset build will continue."
+    "HUGGINGFACE_TOKEN is set. Queued events stay pending, and this build delivers "
+    "them once the login can be read. The dataset build will continue."
 )
 REJECTED_CREDENTIAL_MESSAGE: Final = (
     "Microcosm telemetry is local-only for this run: the ambient Hugging Face "
@@ -104,7 +105,8 @@ GIVEN_TOKEN_UNUSABLE_MESSAGE: Final = (
     # A message, not a secret.
     "Microcosm telemetry is waiting: the collector token this emitter was given "  # noqa: S105
     "has expired or was refused, and it cannot be renewed here. Queued events "
-    "stay pending for delivery by an emitter with a Hugging Face login. The "
+    "stay pending. If the collector had registered this run, a later build on this "
+    "machine with a Hugging Face login of the same user can deliver them. The "
     "dataset build will continue."
 )
 COLLECTOR_URL_HTTPS_ERROR: Final = "collector URL must be an HTTPS origin"

@@ -173,7 +173,7 @@ class TelemetryModule:
 
         ``deadline`` is a ``time.monotonic()`` value. Delivery stops earlier when
         none of this run's events are left to deliver or when this emitter cannot
-        deliver them. Other builds' runs in the queue never use this time.
+        deliver them. No other build's events are sent from here.
         """
         try:
             if self.delivery is not None:

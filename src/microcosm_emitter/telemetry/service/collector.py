@@ -9,6 +9,7 @@ import sys
 import time
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from microcosm_emitter.core.auth import (
     NETWORK_FAILURES,
@@ -140,6 +141,9 @@ class CollectorDelivery:
         #: Other builds' runs whose events the collector refused. This service
         #: does not send them again; a later one tries once more.
         self._refused_other_runs: set[_RunKey] = set()
+        #: Other builds' runs whose last request failed, which wait until
+        #: every other pending run has had its turn.
+        self._failed_other_runs: set[_RunKey] = set()
 
     @property
     def waiting_for_credential(self) -> bool:
@@ -173,11 +177,11 @@ class CollectorDelivery:
     def _flush_another_run(self) -> bool:
         """Send one batch for one run that another build left in the queue.
 
-        Only a service whose own run is registered does so: the collector
-        accepts its login. A pass sends one such batch, so that this service's
-        run never waits for more than one other request. The collector accepts
-        the events only from the user who registered the run. Any refusal
-        leaves the run as it was, for its own build or a later one.
+        Only a service whose own run is registered, and not refused since, does
+        so: the collector accepts its login. A pass sends one such batch, so
+        that this service's run never waits for more than one other batch. The
+        collector accepts the events only from the user who registered the run.
+        Any refusal leaves the run as it was, for its own build or a later one.
         """
         if (
             not self._registered
@@ -211,22 +215,34 @@ class CollectorDelivery:
         elif status is not None and is_permanent_client_error(status):
             self._refused_other_runs.add(run)
         else:
+            self._failed_other_runs.add(run)
             self._other_runs_backoff.defer()
         return False
 
     def _next_other_run(self) -> _RunKey | None:
-        """Return the pending run idle longest that this service may still send."""
-        for registration in self.spool.pending_runs():
-            run = _run_key(registration)
-            if run != self._own_run and run not in self._refused_other_runs:
-                return run
-        return None
+        """Return the run idle longest that this service may still send.
+
+        Runs whose last request failed come after the rest, so that one that
+        keeps failing never holds the others back.
+        """
+        runs = [
+            run
+            for run in map(_run_key, self.spool.pending_runs())
+            if run != self._own_run and run not in self._refused_other_runs
+        ]
+        waiting = [run for run in runs if run not in self._failed_other_runs]
+        if not waiting:
+            self._failed_other_runs.clear()
+            waiting = runs
+        return waiting[0] if waiting else None
 
     def _post_events(
         self, run: _RunKey, events: list[dict[str, Any]], token: str
     ) -> int | None:
         """Send one batch; return the collector's status, or ``None`` without one."""
-        run_id, _ = run
+        # The collector's identifiers may contain a colon. It has registered no
+        # run whose ID needs escaping, so it refuses such a run's events.
+        run_id = quote(run[0], safe=":")
         try:
             status, _ = _http_post(
                 self.collector_url + RUN_EVENTS_PATH_TEMPLATE.format(run_id=run_id),

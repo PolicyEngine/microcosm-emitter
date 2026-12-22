@@ -223,8 +223,12 @@ def test_only_the_registering_users_later_builds_deliver_a_left_run(
         delivery = CollectorDelivery(
             spool, run.as_registration(), development_collector_url=address
         )
-        for _ in range(3):
+        deadline = time.monotonic() + 30
+        # Its own run, then one request for each of the two other runs.
+        while len(delivery._refused_other_runs) + (2 - len(spool.pending_runs())) < 2:
+            assert time.monotonic() < deadline
             delivery.flush_once()
+            time.sleep(0.05)
         assert spool.batch(run.run_id, run.producer_id) == []
 
     try:
