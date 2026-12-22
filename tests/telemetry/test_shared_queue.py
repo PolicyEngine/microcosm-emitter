@@ -473,32 +473,6 @@ def test_an_event_saved_before_another_runs_upload_goes_first(
     ]
 
 
-def test_an_event_saved_during_another_runs_upload_follows_it(
-    spool, collector, monkeypatch
-) -> None:
-    other, own = registration("run-other"), registration("run-own")
-    assert service(spool, other, Login("alice")).flush_own_run()
-    delivery = service(spool, own, Login("alice"))
-    assert flush(delivery)
-    append(spool, other)
-    collector.requests.clear()
-
-    def post(url, payload, token, *, timeout=5.0):
-        if "run-other" in url:
-            append(spool, own)
-        return collector.post(url, payload, token, timeout=timeout)
-
-    monkeypatch.setattr(collector_module, "_http_post", post)
-    assert flush(delivery)
-
-    # So such a pass sends two batches.
-    assert [path.split("/")[3] for _, path in collector.requests] == [
-        "run-other",
-        "run-own",
-    ]
-    assert queued(spool, own) == queued(spool, other) == []
-
-
 def test_other_runs_wait_for_this_runs_retry_delay(spool, collector, clock) -> None:
     other, own = registration("run-other"), registration("run-own")
     others_service = service(spool, other, Login("alice"))
@@ -524,8 +498,9 @@ def test_other_runs_wait_for_this_runs_retry_delay(spool, collector, clock) -> N
     assert left in collector.events
 
 
+@pytest.mark.parametrize("answer", ["ok", "unavailable"])
 def test_a_repaired_login_clears_the_reason_even_if_another_run_goes_next(
-    spool, collector, clock
+    spool, collector, clock, answer
 ) -> None:
     other, own = registration("run-other"), registration("run-own")
     others_service = service(spool, other, Login("alice"))
@@ -542,16 +517,16 @@ def test_a_repaired_login_clears_the_reason_even_if_another_run_goes_next(
     assert others_service.flush_another_run()
     append(spool, other)
 
-    login.answer = "ok"
+    login.answer = answer
     clock[0] += 100.0
-    assert delivery.flush_another_run()
+    assert delivery.flush_another_run() == (answer == "ok")
 
     assert row(spool, own)[2] is None
     assert not delivery.waiting_for_credential
 
 
 def test_an_outage_costs_one_request_a_pass(spool, collector, clock) -> None:
-    """An event saved during another run's upload makes it two, as shown above."""
+    """An event saved during another run's upload makes it two, tested below."""
     other, own = registration("run-other"), registration("run-own")
     assert service(spool, other, Login("alice")).flush_own_run()
     delivery = service(spool, own, Login("alice"))
@@ -777,6 +752,43 @@ def test_a_finished_run_sends_no_other_runs_events(
 
         assert len(queued(spool, other)) == 1
         assert queued(spool, registration("run-own")) == []
+    finally:
+        module.close(time.monotonic())
+        spool.close()
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_an_event_saved_during_another_runs_upload_follows_it(
+    tmp_path, collector, monkeypatch, outage
+) -> None:
+    path = tmp_path / "events.sqlite3"
+    spool = EventSpool(path)
+    other, own = registration("run-other"), registration("run-own")
+    assert service(spool, other, Login("alice")).flush_own_run()
+    module = telemetry_module(path, own, monkeypatch)
+    module.initialize()
+
+    def post(url, payload, token, *, timeout=5.0):
+        if "run-other" in url:
+            append(spool, own)
+        return collector.post(url, payload, token, timeout=timeout)
+
+    try:
+        module.tick(time.monotonic())  # Registers this service's run.
+        assert queued(spool, own) == []
+        append(spool, other)
+        monkeypatch.setattr(collector_module, "_http_post", post)
+        collector.outage = OSError("synthetic outage") if outage else None
+        collector.requests.clear()
+        module.tick(time.monotonic())
+
+        # So such a pass makes two requests, in an outage too.
+        assert [path.split("/")[3] for _, path in collector.requests] == [
+            "run-other",
+            "run-own",
+        ]
+        waiting = 1 if outage else 0
+        assert len(queued(spool, own)) == len(queued(spool, other)) == waiting
     finally:
         module.close(time.monotonic())
         spool.close()

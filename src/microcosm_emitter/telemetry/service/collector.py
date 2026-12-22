@@ -171,10 +171,10 @@ class CollectorDelivery:
         so: the collector accepts its login. This run's events go first, as a
         given token may expire before both are sent: no batch of another run is
         sent while this one has any, or while a failure delays this one. An event
-        saved once another run's batch is on its way waits for that batch. The
-        collector accepts the events only from the user who registered the run.
-        The other run's record is never changed, whatever the answer: its state
-        and the reason it waits belong to its own service.
+        saved after the last look, just before another run's batch is sent, waits
+        for that batch. The collector accepts the events only from the user who
+        registered the run. The other run's record is never changed, whatever the
+        answer: its state and the reason it waits belong to its own service.
         """
         if (
             not self._registered
