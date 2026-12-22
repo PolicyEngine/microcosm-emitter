@@ -58,6 +58,8 @@ class FakeCommit:
     added: dict[str, bytes]
     #: The Hub's date for the commit, in seconds; ``None`` when undated.
     date: float | None = None
+    #: The commit's description (``commit_description``); ``None`` without one.
+    description: str | None = None
 
 
 @dataclass
@@ -213,10 +215,18 @@ class FakeHuggingFaceApi:
         commit_message: str,
         revision: str | None = None,
         parent_commit: str | None = None,
-        # repo_type and every other HfApi argument this fake ignores.
-        **_: Any,
+        # commit_description, which the fake records, and repo_type and every
+        # other HfApi argument, which it ignores.
+        **options: Any,
     ):
         operations = list(operations)
+        commit_description = options.get("commit_description")
+        # Recorded only when sent, so a test can tell an omitted description.
+        described = (
+            {"commit_description": commit_description}
+            if "commit_description" in options
+            else {}
+        )
         self._record(
             "create_commit",
             repo_id=repo_id,
@@ -224,6 +234,7 @@ class FakeHuggingFaceApi:
             commit_message=commit_message,
             revision=revision,
             parent_commit=parent_commit,
+            **described,
         )
         while self._before_commit:
             self._before_commit.pop(0)()
@@ -243,6 +254,7 @@ class FakeHuggingFaceApi:
                 parent=head.oid,
                 added=added,
             )
+            repository.commits[-1].description = commit_description
         if self._after_commit_failures:
             raise self._after_commit_failures.pop(0)
         return SimpleNamespace(oid=oid, commit_url=f"https://fake/{oid}")

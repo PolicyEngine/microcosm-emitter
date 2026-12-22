@@ -552,9 +552,9 @@ class EmitterClient:
         sent (the codes are listed on ``CollectorSubmissionReceipt``),
         including collector settings the emitter refused
         (``COLLECTOR_SETTINGS_REFUSED``). ``None`` when collector submissions
-        are off, the hand-over described no build or (for a bundle or
-        publication) named no file the collector takes, or no emitter
-        answered.
+        are off, the hand-over described no build or (for a bundle, or a
+        publication that did not ask to make its build current) named no file
+        the collector takes, or no emitter answered.
         """
         response = self._query(
             HUGGING_FACE_MODULE,
