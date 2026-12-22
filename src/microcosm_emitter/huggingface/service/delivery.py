@@ -64,7 +64,8 @@ DATASET_BUNDLE = "dataset_bundle"
 #: commit description), a publication adding a report or giving a reason
 #: (the commit description), or a described publication that asks to make
 #: its build current (the ``releases.json`` kept for its collector row). It
-#: waits for an emitter that has this kind.
+#: waits for an emitter that has this kind, and is stored as
+#: ``release_change`` once it settles.
 RELEASE_CHANGE_V2 = "release_change_v2"
 #: The two kinds of release-change job, which this emitter treats alike.
 RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2})
@@ -483,6 +484,9 @@ class HuggingFaceDelivery:
             now=self.clock(),
             committed=result.committed,
             files=result.kept_files,
+            # Once settled it is listed as earlier releases list a landed
+            # change, so they still order their changes after it.
+            settled_kind=RELEASE_CHANGE if job.kind == RELEASE_CHANGE_V2 else None,
         )
 
     def _deliver_job(self, hub: DatasetRepository, held: HeldLeases) -> bool:

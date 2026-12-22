@@ -300,6 +300,7 @@ class HandoverJobs:
         committed: bool = False,
         retry_after: float | None = None,
         files: Mapping[str, bytes] | None = None,
+        settled_kind: str | None = None,
     ) -> bool:
         """Record one attempt; only the current lease holder may do so.
 
@@ -310,7 +311,9 @@ class HandoverJobs:
         ``releases.json`` that a described promotion, withdrawal, or
         publication with ``make_current`` wrote or found, for its collector
         row. Like the copies, they are removed once every
-        destination has settled, at once when none is still pending. Returns
+        destination has settled, at once when none is still pending. A job
+        that settles is stored under ``settled_kind`` when given, the kind
+        earlier emitter releases read its kind of job under. Returns
         whether the attempt was recorded: False when the lease was lost, and
         then ``files`` are not kept either.
         """
@@ -337,6 +340,8 @@ class HandoverJobs:
                 )
             else:
                 row.status = str(receipt["status"])
+                if settled_kind is not None:
+                    row.kind = settled_kind
                 still_pending = session.scalar(
                     select(HandoverJob.destination)
                     .where(

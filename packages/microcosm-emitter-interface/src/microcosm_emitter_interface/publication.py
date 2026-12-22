@@ -311,8 +311,8 @@ class PromoteBuild:
     ``releases/<release>/<build>/verification_report.json``, by its SHA-256.
     The release writer refuses the promotion when that file is not in the
     build's folder (``VERIFICATION_REPORT_MISSING``) or its bytes have another
-    SHA-256 (``VERIFICATION_REPORT_DIFFERS``); it reads nothing else of the
-    report. ``forced_reason`` says why the promotion goes ahead although
+    SHA-256 (``VERIFICATION_REPORT_DIFFERS``), also when the build is
+    already current; it reads nothing else of the report. ``forced_reason`` says why the promotion goes ahead although
     promotion checks did not pass, for example for a rollback to a build
     without a report. Either, both or neither may be given. The release
     writer writes the report's path and SHA-256, and the reason, into the

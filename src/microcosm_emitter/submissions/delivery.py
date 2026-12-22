@@ -123,8 +123,10 @@ COLLECTOR_FOLDER_TOO_LONG: Final = "COLLECTOR_FOLDER_TOO_LONG"
 #: so there is no build for a ``releases-record`` submission to name.
 NO_CURRENT_BUILD: Final = "NO_CURRENT_BUILD"
 #: A publication that asked to make its build current names no file the
-#: collector takes, and its commit did not make the build current (a newer
-#: change to ``current`` overtook it), so it has nothing to submit.
+#: collector takes, and the commit that added its build's folder did not make
+#: the build current (a newer change to ``current`` overtook it, or the build
+#: was first published without making it current), so it has nothing to
+#: submit.
 NOT_MADE_CURRENT: Final = "NOT_MADE_CURRENT"
 #: A promotion or withdrawal landed without the ``releases.json`` it wrote
 #: being kept for its collector row: an emitter release that keeps none
@@ -452,8 +454,8 @@ class CollectorSubmissionDelivery:
         The Hugging Face row keeps the ``releases.json`` of ``commit``: the
         publication's commit, or, for a build found already published, the
         commit that added its folder. It is submitted only when it names the
-        build as current; otherwise a newer change to ``current`` overtook the
-        publication, and that change reports itself. Without the file, a
+        build as current; otherwise that commit did not make the build
+        current, and the change that did reports itself. Without the file, a
         publication whose receipt names its build as current landed without
         the file being kept, which the entry records as
         ``RELEASES_RECORD_MISSING``.
