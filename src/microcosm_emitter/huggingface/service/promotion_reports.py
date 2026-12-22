@@ -11,9 +11,9 @@ The report's path and SHA-256, and a forced reason, are written into the
 description of the change's commit. The commit's title stays as it was,
 because the writer orders changes by the times in titles.
 
-A publication that made its build current reports that change to the
-collector with the ``releases.json`` its commit wrote, also when a retry
-finds the build already published (``record_making_current``).
+A publication that asks to make its build current reports that change to
+the collector with the ``releases.json`` its commit wrote, also when a retry
+finds the build already published (``folder_commit_record``).
 """
 
 from __future__ import annotations
@@ -22,12 +22,7 @@ import hashlib
 from typing import TYPE_CHECKING, Final
 
 from microcosm_emitter_interface.publication import PromoteBuild, PublishRelease
-from microcosm_emitter_interface.releases import (
-    RELEASES_RECORD_PATH,
-    ReleaseRecordError,
-    ReleasesRecord,
-    Violation,
-)
+from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH, Violation
 from microcosm_emitter_interface.verification_reports import (
     VERIFICATION_REPORT_ROLE,
     report_path,
@@ -117,25 +112,18 @@ def _named_report(change: ReleaseChange) -> tuple[str, str] | None:
     return None
 
 
-def record_making_current(
+def folder_commit_record(
     repository: DatasetRepository, change: PublishRelease, commit: str | None
 ) -> bytes | None:
-    """Return the ``releases.json`` at ``commit`` if it names the build as current.
+    """Return the ``releases.json`` at ``commit``, the commit that added the folder.
 
-    Read only for a publication with collector provenance that asked to make
-    its build current, since only its collector row submits the file.
-    ``None`` without such a file: the commit that added the folder had none
-    (it was not the writer's), or the publication's commit did not make the
-    build current, because a newer change to ``current`` had landed first.
-    Errors reading the Hub propagate.
+    Read only for a publication with collector provenance that asks to make
+    its build current, since only its collector row submits the file (when
+    it names the build as current). ``None`` when the commit has no such
+    file (it was not the writer's). Errors reading the Hub propagate.
     """
     if not (change.make_current and change.collector is not None and commit):
         return None
     if not repository.file_exists(RELEASES_RECORD_PATH, revision=commit):
         return None
-    content = repository.download(RELEASES_RECORD_PATH, revision=commit)
-    try:
-        entry = ReleasesRecord.parse(content).releases.get(change.release)
-    except ReleaseRecordError:
-        return None
-    return content if entry is not None and entry.current == change.build else None
+    return repository.download(RELEASES_RECORD_PATH, revision=commit)

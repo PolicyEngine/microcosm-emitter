@@ -133,7 +133,7 @@ def test_a_publication_without_a_report_or_reason_has_no_description(hub, tmp_pa
     (create_commit,) = [
         arguments for method, arguments in hub.calls if method == "create_commit"
     ]
-    assert create_commit["commit_description"] is None
+    assert "commit_description" not in create_commit
 
 
 def test_a_promotion_records_its_report_in_the_commit_description(hub, tmp_path):

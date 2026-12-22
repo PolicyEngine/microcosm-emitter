@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from microcosm_emitter_interface.bundles import CALIBRATION_DIAGNOSTICS_ROLE
-from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH, build_folder
+from microcosm_emitter_interface.releases import (
+    RELEASES_RECORD_PATH,
+    ReleaseRecordError,
+    ReleasesRecord,
+    build_folder,
+)
 from microcosm_emitter_interface.submissions import (
     EXECUTION_OVERLAY_ROLE,
     ORRERY_EVIDENCE_ROLE,
@@ -115,14 +120,27 @@ def makes_current(request: Mapping[str, Any]) -> bool:
     return is_publication(request) and request.get("make_current") is True
 
 
+def names_build_current(record: bytes, request: Mapping[str, Any]) -> bool:
+    """Whether ``releases.json`` names the request's build as its release's current.
+
+    A file that cannot be read as ``releases.json`` names none.
+    """
+    try:
+        entry = ReleasesRecord.parse(record).releases.get(request["release"])
+    except ReleaseRecordError:
+        return False
+    return entry is not None and entry.current == request["build"]
+
+
 def wants_releases_record(request: Mapping[str, Any]) -> bool:
     """Whether a hand-over describes its build and may change ``current``.
 
     That is a promotion or withdrawal, or a publication that asks to make its
     build current, with collector provenance. Such a hand-over is submitted
-    as a ``releases-record`` once it lands (a publication only if its commit
-    made its build current), so the ``releases.json`` its commit wrote is
-    kept for its collector row, which is queued before its Hugging Face row.
+    as a ``releases-record`` once it lands (a publication only if the
+    ``releases.json`` its commit wrote names its build as current), so that
+    file is kept for its collector row, which is queued before its Hugging
+    Face row.
     """
     return (is_record_change(request) or makes_current(request)) and isinstance(
         request.get("collector"), Mapping

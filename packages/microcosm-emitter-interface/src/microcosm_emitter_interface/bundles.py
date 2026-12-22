@@ -95,8 +95,9 @@ def check_bundle_files(files: Sequence[BundleFile]) -> None:
     Each name appears once, exactly one file has the role ``staged_manifest``,
     at most one each has ``build_manifest`` and ``checksums``, and at least one
     file has another role, which marks an output. At most one file has the
-    role ``verification_report``, and it is named ``verification_report.json``;
-    it is an output, uploaded and compared with the others.
+    role ``verification_report``, and it is named ``verification_report.json``,
+    a name no file of another role has; it is an output, uploaded and
+    compared with the others.
     """
     names = [item.name for item in files]
     if len(set(names)) != len(names):

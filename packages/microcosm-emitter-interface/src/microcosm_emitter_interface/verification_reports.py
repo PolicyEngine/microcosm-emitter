@@ -16,7 +16,7 @@ accepts is never refused there.
 from __future__ import annotations
 
 import unicodedata
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from microcosm_emitter_interface.releases import build_folder
 
@@ -44,11 +44,14 @@ def report_path(release: str, build: str) -> str:
     return f"{build_folder(release, build)}/{VERIFICATION_REPORT_FILE_NAME}"
 
 
-def check_report_files(files: Sequence[_NamedFile], *, holder: str) -> None:
+def check_report_files(
+    files: Sequence[_NamedFile], *, holder: Literal["bundle", "build"]
+) -> None:
     """Raise ``ValueError`` unless at most one file is a report, by its fixed name.
 
-    ``holder`` names what holds the files in the message (``bundle`` or
-    ``build``).
+    The name and the role go together both ways: a promotion's check finds
+    the report by its name alone. ``holder`` names what holds the files in
+    the message.
     """
     reports = [item for item in files if item.role == VERIFICATION_REPORT_ROLE]
     if len(reports) > 1:
@@ -58,6 +61,16 @@ def check_report_files(files: Sequence[_NamedFile], *, holder: str) -> None:
         error_message = (
             f"A {holder}'s {VERIFICATION_REPORT_ROLE} file is named "
             f"{VERIFICATION_REPORT_FILE_NAME}."
+        )
+        raise ValueError(error_message)
+    if any(
+        item.name == VERIFICATION_REPORT_FILE_NAME
+        and item.role != VERIFICATION_REPORT_ROLE
+        for item in files
+    ):
+        error_message = (
+            f"A {holder}'s {VERIFICATION_REPORT_FILE_NAME} has the role "
+            f"{VERIFICATION_REPORT_ROLE}."
         )
         raise ValueError(error_message)
 

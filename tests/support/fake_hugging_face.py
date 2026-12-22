@@ -221,14 +221,20 @@ class FakeHuggingFaceApi:
     ):
         operations = list(operations)
         commit_description = options.get("commit_description")
+        # Recorded only when sent, so a test can tell an omitted description.
+        described = (
+            {"commit_description": commit_description}
+            if "commit_description" in options
+            else {}
+        )
         self._record(
             "create_commit",
             repo_id=repo_id,
             operations=[operation.path_in_repo for operation in operations],
             commit_message=commit_message,
-            commit_description=commit_description,
             revision=revision,
             parent_commit=parent_commit,
+            **described,
         )
         while self._before_commit:
             self._before_commit.pop(0)()

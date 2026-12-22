@@ -87,8 +87,8 @@ from microcosm_emitter.huggingface.service.hub import (
 )
 from microcosm_emitter.huggingface.service.promotion_reports import (
     commit_description,
+    folder_commit_record,
     named_report_violations,
-    record_making_current,
 )
 from microcosm_emitter.huggingface.service.queue import sha256_file
 from microcosm_emitter_interface.publication import (
@@ -179,9 +179,10 @@ class ReleaseOutcome:
     in ``releases.json`` once the change was applied (or found applied), or
     ``None`` when the release has no current build. ``record`` is the
     ``releases.json`` at ``commit`` when the writer wrote it there, or found
-    it already as the change would write it (see ``_found_unchanged``); for
-    a publication, only when that file names its build as current (see
-    ``_already_published``). It is ``None`` on every other status.
+    it already as the change would write it (see ``_found_unchanged``), or,
+    for a publication found already published, the one at the commit that
+    added its folder (see ``_already_published``). It is ``None`` on every
+    other status.
     """
 
     status: ReleaseStatus
@@ -696,15 +697,18 @@ def _commit_release_record(
         if is_parent_conflict(error):
             return None
         return _pending(UPLOAD_FAILED)
-    publication = isinstance(change, PublishRelease)
-    note = _not_made_current(change, after) if order.overtaken and publication else None
+    note = (
+        _not_made_current(change, after)
+        if order.overtaken and isinstance(change, PublishRelease)
+        else None
+    )
     return ReleaseOutcome(
         "published",
         message=note,
         commit=commit,
         committed=True,
         current=current,
-        record=None if publication and current != change.build else record,
+        record=record,
     )
 
 
@@ -749,8 +753,8 @@ def _already_published(
     changed the manifest). A publication with collector provenance, whose
     submissions name that commit, stays pending until the Hub reports it;
     one without provenance reports the head instead, as before. Its
-    ``record`` is the ``releases.json`` at that commit if that made the build
-    current, whatever the head names now (``record_making_current``).
+    ``record`` is the ``releases.json`` at that commit, whatever the head
+    names now (``folder_commit_record``).
     """
     release, build = change.release, change.build
     entry = record.releases.get(release)
@@ -766,7 +770,7 @@ def _already_published(
             local_manifest.read_bytes()
         )
         commit = repository.last_commit(manifest_path) if same else None
-        made_current = record_making_current(repository, change, commit)
+        folder_record = folder_commit_record(repository, change, commit)
     # Any failure reading either manifest, the commit or its releases.json
     # leaves the change pending for a retry.
     except Exception:  # noqa: BLE001
@@ -790,5 +794,5 @@ def _already_published(
         message=message,
         commit=commit,
         current=entry.current,
-        record=made_current,
+        record=folder_record,
     )

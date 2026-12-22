@@ -181,7 +181,8 @@ class PublishRelease:
     whatever build is current now.
 
     The files may include the build's verification report: at most one file
-    with the role ``verification_report``, named ``verification_report.json``.
+    with the role ``verification_report``, named ``verification_report.json``,
+    a name no file of another role has.
     ``forced_reason`` (with ``make_current`` only) is recorded, with the
     report's path and SHA-256, in the description of the release commit.
     """
@@ -205,10 +206,10 @@ class PublishRelease:
         be ``ReleaseFile`` values with distinct names, among them
         ``release_manifest.json``, which alone has the role
         ``release_manifest``, and at most one report, named
-        ``verification_report.json``. A given ``collector`` must be a
-        ``CollectorProvenance`` naming this release and build, and a given
-        ``forced_reason`` must pass ``check_forced_reason`` and needs
-        ``make_current``.
+        ``verification_report.json``, a name no other file has. A given
+        ``collector`` must be a ``CollectorProvenance`` naming this release
+        and build, and a given ``forced_reason`` must pass
+        ``check_forced_reason`` and needs ``make_current``.
         """
         _check_reference(self.repository, self.release, self.build, self.request_id)
         role_identifier(self.release_role, label="release_role")
