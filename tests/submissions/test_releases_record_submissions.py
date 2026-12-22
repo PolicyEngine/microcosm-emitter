@@ -42,8 +42,11 @@ def provenance(build):
     )
 
 
-def publish(controls, build, *, make_current, request_id):
-    """Publish ``build`` without provenance and let it land; return its receipt."""
+def publish(controls, build, *, make_current, request_id, report=None):
+    """Publish ``build`` without provenance and let it land; return its receipt.
+
+    ``report`` is the content of the build's verification report, if any.
+    """
     directory = controls.tmp_path / "releases" / build
     directory.mkdir(parents=True, exist_ok=True)
     contents = {
@@ -53,6 +56,8 @@ def publish(controls, build, *, make_current, request_id):
         ),
         "microcosm_uk_2024_25.h5": ("dataset", b"synthetic h5 bytes"),
     }
+    if report is not None:
+        contents["verification_report.json"] = ("verification_report", report)
     files = []
     for name, (role, content) in contents.items():
         (directory / name).write_bytes(content)
@@ -87,17 +92,21 @@ def publish_two_builds(controls):
     publish(controls, LATER_BUILD, make_current=False, request_id="publish-later")
 
 
-def record_change(command, build, *, collector="own", request_id="change-request-1"):
+def record_change(
+    command, build, *, collector="own", request_id="change-request-1", **fields
+):
     """Return the promotion or withdrawal message of ``build``.
 
     ``collector`` is the provenance to send: by default ``build``'s own, or
-    ``None`` for none.
+    ``None`` for none. ``fields`` are the change's other fields, such as a
+    promotion's named report and reason.
     """
     message = RECORD_CHANGES[command](
         repository=PRIVATE_REPOSITORY,
         release=RELEASE,
         build=build,
         request_id=request_id,
+        **fields,
     ).message()
     if collector == "own":
         collector = provenance(build)
@@ -208,6 +217,46 @@ def test_a_described_promotion_submits_the_releases_json_it_committed(
     [submitted] = receipt["submissions"]
     assert submitted["kind"] == "releases-record"
     assert submitted["submission_id"] in controls.collector.submissions
+
+
+def test_a_forced_promotion_naming_its_report_submits_the_releases_json(
+    submitting_module,
+):
+    """The report and the reason go into the commit's description only."""
+    controls = submitting_module
+    report = b'{"kind": "verification_report"}'
+    reason = "Approved by the release owner after review."
+    publish(controls, CURRENT_BUILD, make_current=True, request_id="publish-current")
+    publish(
+        controls,
+        LATER_BUILD,
+        make_current=False,
+        request_id="publish-later",
+        report=report,
+    )
+    report_sha256 = hashlib.sha256(report).hexdigest()
+    message = record_change(
+        "promote_build",
+        LATER_BUILD,
+        verification_report_sha256=report_sha256,
+        forced_reason=reason,
+    )
+    hand_over(controls, message)
+
+    cycle(controls)
+
+    promotion = controls.hub.commits(PRIVATE_REPOSITORY)[-1]
+    assert release_receipt(controls, message)["current"] == LATER_BUILD
+    assert promotion.description == (
+        f"Verification report: releases/{RELEASE}/{LATER_BUILD}/"
+        f"verification_report.json (SHA-256 {report_sha256})\n"
+        f"Forced promotion: {reason}"
+    )
+    record = record_at(controls, promotion.oid)
+    assert controls.collector.created == [
+        releases_record_body(build=LATER_BUILD, commit=promotion.oid, record=record)
+    ]
+    assert collector_receipt(controls, message)["status"] == "awaiting_final_status"
 
 
 def test_a_described_withdrawal_submits_the_releases_json_naming_the_current_build(

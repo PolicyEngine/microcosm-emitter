@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "module": "huggingface",
+  "kind": "query",
+  "sequence": 19,
+  "body": {
+    "protocol_version": 1,
+    "command": "promote_build",
+    "request_id": "fixture-request-forced",
+    "repository": "policyengine/fixture-private",
+    "release": "fixture-release",
+    "build": "fixture-build-reported",
+    "verification_report_sha256": "bd3ba542519766a77754c2da128f62ca06cde025ec92632edb80e92acba9505b",
+    "forced_reason": "Approved by the release owner after review."
+  },
+  "response_keys": [
+    "receipt"
+  ]
+}

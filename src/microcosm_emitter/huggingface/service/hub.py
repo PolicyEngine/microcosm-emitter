@@ -153,18 +153,23 @@ class DatasetRepository:
         *,
         message: str,
         parent_commit: str | None = None,
+        description: str | None = None,
     ) -> str:
         """Write several files in one commit and return the new revision.
 
         Pinning ``parent_commit`` makes a concurrent write fail with a
         conflict (see ``is_parent_conflict``) instead of interleaving.
+        ``description`` becomes the commit's description, below its title
+        ``message``; the Hub is sent one only when it is given.
         """
+        described = {} if description is None else {"commit_description": description}
         info = self.api.create_commit(
             repo_id=self.repo_id,
             operations=list(operations),
             commit_message=message,
             repo_type="dataset",
             parent_commit=parent_commit,
+            **described,
         )
         oid = (
             info.get("oid") if isinstance(info, Mapping) else getattr(info, "oid", None)

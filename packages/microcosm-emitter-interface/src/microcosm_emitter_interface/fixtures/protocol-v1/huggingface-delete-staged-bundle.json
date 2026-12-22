@@ -2,7 +2,7 @@
   "protocol_version": 1,
   "module": "huggingface",
   "kind": "query",
-  "sequence": 16,
+  "sequence": 20,
   "body": {
     "protocol_version": 1,
     "command": "delete_staged_bundle",

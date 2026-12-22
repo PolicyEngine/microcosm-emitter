@@ -412,6 +412,7 @@ def release_change_from_message(message: Mapping[str, Any]) -> ReleaseChange:
                 make_current=message.get("make_current"),
                 request_id=message.get("request_id"),
                 collector=_collector_provenance(message.get("collector")),
+                forced_reason=message.get("forced_reason"),
                 files=tuple(
                     ReleaseFile(
                         name=entry.get("name"),
@@ -423,9 +424,18 @@ def release_change_from_message(message: Mapping[str, Any]) -> ReleaseChange:
                     for entry in entries
                 ),
             )
-        if command in {"promote_build", "withdraw_build"}:
-            change = PromoteBuild if command == "promote_build" else WithdrawBuild
-            return change(
+        if command == "promote_build":
+            return PromoteBuild(
+                repository=message.get("repository"),
+                release=message.get("release"),
+                build=message.get("build"),
+                request_id=message.get("request_id"),
+                collector=_collector_provenance(message.get("collector")),
+                verification_report_sha256=message.get("verification_report_sha256"),
+                forced_reason=message.get("forced_reason"),
+            )
+        if command == "withdraw_build":
+            return WithdrawBuild(
                 repository=message.get("repository"),
                 release=message.get("release"),
                 build=message.get("build"),

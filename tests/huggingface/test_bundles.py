@@ -24,12 +24,18 @@ DIAGNOSTICS = b'{"schema_version":8}'
 
 
 def bundle_files(
-    directory, *, dataset=DATASET, manifest_note="first", build_record=None
+    directory,
+    *,
+    dataset=DATASET,
+    manifest_note="first",
+    build_record=None,
+    verification_report=None,
 ):
     """Write a bundle laid out as Microcosm's write_sidecars leaves it.
 
     Returns the bundle's files and each file's content by name. ``build_record``
-    adds the national build's record as an output.
+    adds the national build's record as an output, and ``verification_report``
+    the build's verification report.
     """
     directory.mkdir(parents=True, exist_ok=True)
     outputs = {
@@ -41,6 +47,11 @@ def bundle_files(
     }
     if build_record is not None:
         outputs["build_record.json"] = ("build_record", build_record)
+    if verification_report is not None:
+        outputs["verification_report.json"] = (
+            "verification_report",
+            verification_report,
+        )
     digests = {
         name: {"sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
         for name, (_, content) in outputs.items()
@@ -163,6 +174,42 @@ def test_a_different_bundle_under_the_same_run_is_never_overwritten(
     controls.clock.advance(600)
     cycle(controls)
     assert receipt_of(controls, other.handover_id())["attempts"] == 1
+
+
+def test_a_bundle_uploads_its_verification_report_with_its_outputs(
+    hugging_face_module,
+):
+    """The report is an output: uploaded, and compared when staged again."""
+    from microcosm_emitter_interface import (
+        VERIFICATION_REPORT_FILE_NAME,
+        VERIFICATION_REPORT_ROLE,
+    )
+
+    controls = hugging_face_module
+    report = b'{"kind": "verification_report", "verdict": "passed"}'
+    first, _, _ = stage_bundle(controls, verification_report=report)
+    cycle(controls)
+    (commit,) = private_commits(controls)
+    controls.clock.advance(60)
+    changed, _, _ = stage_bundle(
+        controls,
+        directory="changed",
+        verification_report=b'{"kind": "verification_report", "verdict": "failed"}',
+    )
+    cycle(controls)
+
+    assert [
+        (item.name, item.role)
+        for item in first.files
+        if item.role == VERIFICATION_REPORT_ROLE
+    ] == [(VERIFICATION_REPORT_FILE_NAME, "verification_report")]
+    assert commit.added[f"staged/uk-run-1/{VERIFICATION_REPORT_FILE_NAME}"] == report
+    staged = json.loads(commit.added["staged/uk-run-1/staged_manifest.json"])
+    assert VERIFICATION_REPORT_FILE_NAME in staged["files"]
+    assert receipt_of(controls, first.handover_id())["status"] == "uploaded"
+    assert private_commits(controls) == [commit]
+    receipt = receipt_of(controls, changed.handover_id())
+    assert (receipt["status"], receipt["error_code"]) == ("failed", "REMOTE_DIFFERS")
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ from __future__ import annotations
 import getpass
 import os
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -31,7 +32,9 @@ from microcosm_emitter.huggingface.service.deletions import (
 from microcosm_emitter.huggingface.service.delivery import (
     CREDENTIAL_MISSING,
     DATASET_BUNDLE,
+    RELEASE_CHANGE_KINDS,
     HuggingFaceDelivery,
+    release_change_kind,
 )
 from microcosm_emitter.huggingface.service.hub import (
     DatasetRepository,
@@ -68,6 +71,7 @@ from microcosm_emitter.submissions.delivery import (
 from microcosm_emitter.submissions.planning import (
     submitted_file_names,
     wants_collector_submission,
+    wants_releases_record,
 )
 from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
 from microcosm_emitter_interface.identifiers import repository_identifier
@@ -245,7 +249,7 @@ class HuggingFaceModule:
             RELEASE_CHANGE: DeliveryWorker(
                 "release-changes",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({RELEASE_CHANGE}), stop_requested=stop_requested
+                    RELEASE_CHANGE_KINDS, stop_requested=stop_requested
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,
@@ -451,7 +455,8 @@ class HuggingFaceModule:
         """Queue a hand-over's collector row, with the file copies it submits.
 
         Called once a bundle's or publication's Hugging Face row is queued,
-        and before a promotion's or withdrawal's (see ``_release_change``).
+        and before a promotion's or withdrawal's, or a publication's that may
+        change its release's current build (see ``_release_change``).
         ``copies`` returns the bytes copied at hand-over. It is called only
         when the hand-over has no collector row yet, since a repeated
         hand-over keeps the row's copies, and inside the error handling, so a
@@ -467,9 +472,10 @@ class HuggingFaceModule:
             queued = self.queue.job_receipt(handover_id, DESTINATION_COLLECTOR)
             files = copies() if queued is None else {}
             self.collector_delivery.enqueue_for_handover(handover_id, request, files)
-        # The Hugging Face row is queued, or (for a promotion or withdrawal)
-        # is queued next: any failure to queue the collector row only warns,
-        # and the request is answered with its Hugging Face receipt.
+        # The Hugging Face row is queued, or (for a promotion, a withdrawal or
+        # a publication that asks to make its build current) is queued next:
+        # any failure to queue the collector row only warns, and the request
+        # is answered with its Hugging Face receipt.
         except Exception as error:  # noqa: BLE001
             self.delivery.warn_once(
                 "collector queue",
@@ -512,14 +518,26 @@ class HuggingFaceModule:
         for_collector = self.collector_delivery is not None and (
             wants_collector_submission(hand_over.request)
         )
-        if for_collector and not isinstance(change, PublishRelease):
-            # A promotion or withdrawal copies nothing. Its collector row is
-            # queued first, so that the Hugging Face row, however soon it
+        # A publication's files are not copied for Hugging Face; only the ones
+        # the collector takes, after the release lands. A promotion or
+        # withdrawal copies nothing.
+        copies: Callable[[], Mapping[str, bytes]] = (
+            partial(
+                copy_publication_files,
+                change,
+                submitted_file_names(hand_over.request),
+            )
+            if isinstance(change, PublishRelease)
+            else dict
+        )
+        collector_first = for_collector and wants_releases_record(hand_over.request)
+        if collector_first:
+            # Queued first, so that the Hugging Face row, however soon it
             # lands, finds it and keeps the releases.json it wrote for it.
-            self._queue_for_collector(hand_over.handover_id, hand_over.request, dict)
+            self._queue_for_collector(hand_over.handover_id, hand_over.request, copies)
         receipt = self.queue.enqueue_job(
             handover_id=hand_over.handover_id,
-            kind=RELEASE_CHANGE,
+            kind=release_change_kind(hand_over.request),
             target=hand_over.repository,
             request=hand_over.request,
             receipt={
@@ -535,17 +553,10 @@ class HuggingFaceModule:
                 "current": None,
             },
             now=self.clock(),
+            equivalent_kinds=RELEASE_CHANGE_KINDS,
         )
-        if for_collector and isinstance(change, PublishRelease):
-            # A publication's files are not copied for Hugging Face; only the
-            # ones the collector takes, after the release lands.
-            self._queue_for_collector(
-                hand_over.handover_id,
-                hand_over.request,
-                lambda: copy_publication_files(
-                    change, submitted_file_names(hand_over.request)
-                ),
-            )
+        if for_collector and not collector_first:
+            self._queue_for_collector(hand_over.handover_id, hand_over.request, copies)
         return receipt
 
     def _handover_receipt(self, message: JsonObject) -> dict[str, Any] | None:

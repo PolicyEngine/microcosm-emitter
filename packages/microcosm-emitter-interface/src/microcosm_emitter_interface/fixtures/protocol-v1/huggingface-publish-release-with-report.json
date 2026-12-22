@@ -1,0 +1,48 @@
+{
+  "protocol_version": 1,
+  "module": "huggingface",
+  "kind": "query",
+  "sequence": 17,
+  "files": {
+    "release_manifest.json": "{\"release\":\"fixture-release\",\"build\":\"fixture-build-reported\"}",
+    "dataset.h5": "synthetic rows",
+    "verification_report.json": "{\"kind\":\"verification_report\"}"
+  },
+  "body": {
+    "protocol_version": 1,
+    "command": "publish_release",
+    "request_id": "fixture-request-reported",
+    "repository": "policyengine/fixture-private",
+    "release": "fixture-release",
+    "build": "fixture-build-reported",
+    "release_role": "national_default",
+    "make_current": true,
+    "files": [
+      {
+        "name": "release_manifest.json",
+        "role": "release_manifest",
+        "local_path": "{directory}/release_manifest.json",
+        "sha256": "b0afb562860592b9cbcd27529999d38f25137e4da3ff3c7f3a24c5c57d19b6a9",
+        "bytes": 62
+      },
+      {
+        "name": "dataset.h5",
+        "role": "dataset",
+        "local_path": "{directory}/dataset.h5",
+        "sha256": "5cc590aa15e97595e13963c72aea8d3fbe65fbf5dd5f8fc690ee479f73d45548",
+        "bytes": 14
+      },
+      {
+        "name": "verification_report.json",
+        "role": "verification_report",
+        "local_path": "{directory}/verification_report.json",
+        "sha256": "bd3ba542519766a77754c2da128f62ca06cde025ec92632edb80e92acba9505b",
+        "bytes": 30
+      }
+    ],
+    "forced_reason": "Approved by the release owner after review."
+  },
+  "response_keys": [
+    "receipt"
+  ]
+}

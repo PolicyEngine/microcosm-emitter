@@ -8,9 +8,12 @@ from pathlib import Path
 import pytest
 from fake_hugging_face import PRIVATE_REPOSITORY
 
+from microcosm_emitter_interface.bundles import handover_identifier
 from microcosm_emitter_interface.client import EmitterClient
 from microcosm_emitter_interface.identifiers import ROLE_IDENTIFIER, SAFE_IDENTIFIER
+from microcosm_emitter_interface.protocol_fixtures import protocol_fixtures
 from microcosm_emitter_interface.publication import (
+    RELEASE_CHANGE,
     PromoteBuild,
     PublishRelease,
     ReleaseFile,
@@ -275,3 +278,173 @@ def test_an_unavailable_release_receipt_names_no_current_build(
     assert receipt["status"] == "unavailable"
     assert "current" in receipt, "the receipt does not say which build is current"
     assert receipt["current"] is None
+
+
+#: A verification report's bytes; the interface never reads them.
+REPORT = b'{"kind": "verification_report"}'
+REPORT_SHA256 = hashlib.sha256(REPORT).hexdigest()
+REASON = "Approved by the release owner after review."
+#: Messages for a forced reason that is not a usable single line.
+BLANK_REASON = "forced_reason must be a string that is not blank."
+LONG_REASON = "forced_reason has at most 500 characters."
+MULTILINE_REASON = "forced_reason must be one line with no control characters."
+
+
+@pytest.mark.parametrize(
+    ("report_names", "message"),
+    [
+        (
+            ("verification_report.json", "verification_report_copy.json"),
+            "A build has at most one verification_report file.",
+        ),
+        (
+            ("report.json",),
+            "A build's verification_report file is named verification_report.json.",
+        ),
+    ],
+    ids=["two-reports", "renamed-report"],
+)
+def test_publications_with_two_reports_or_a_renamed_report_cannot_be_built(
+    tmp_path, report_names, message
+):
+    reports = tuple(
+        release_file(tmp_path, name, "verification_report", REPORT)
+        for name in report_names
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        publication(tmp_path, files=(*build_files(tmp_path), *reports))
+
+
+def test_a_build_file_named_as_the_report_must_have_the_report_role(tmp_path):
+    """The promotion check finds the report by its name alone."""
+    other_role = release_file(
+        tmp_path, "verification_report.json", "demographics", REPORT
+    )
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "A build's verification_report.json has the role verification_report."
+        ),
+    ):
+        publication(tmp_path, files=(*build_files(tmp_path), other_role))
+
+
+def test_a_promotion_without_report_or_reason_keeps_its_message_and_hand_over_id():
+    (fixture,) = [
+        fixture
+        for fixture in protocol_fixtures(1)
+        if fixture.name == "huggingface-promote-build"
+    ]
+    reference = {
+        "repository": "policyengine/fixture-private",
+        "release": "fixture-release",
+        "build": "fixture-build",
+        "request_id": "fixture-request",
+    }
+    plain = PromoteBuild(**reference)
+    described = PromoteBuild(
+        **reference, verification_report_sha256=REPORT_SHA256, forced_reason=REASON
+    )
+
+    assert plain.message() == fixture.body
+    assert plain.handover_id() == handover_identifier(RELEASE_CHANGE, fixture.body)
+    assert described.message() == {
+        **fixture.body,
+        "verification_report_sha256": REPORT_SHA256,
+        "forced_reason": REASON,
+    }
+    assert described.handover_id() != plain.handover_id()
+
+
+def test_a_publication_without_a_reason_keeps_its_message(tmp_path):
+    plain = publication(tmp_path, make_current=True, request_id="fixed-request")
+    forced = publication(
+        tmp_path, make_current=True, request_id="fixed-request", forced_reason=REASON
+    )
+    assert "forced_reason" not in plain.message()
+    assert forced.message() == {**plain.message(), "forced_reason": REASON}
+
+
+def test_a_forced_reason_on_a_publication_needs_make_current(tmp_path):
+    with pytest.raises(
+        ValueError, match=re.escape("A forced reason needs make_current.")
+    ):
+        publication(tmp_path, forced_reason=REASON)
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("", BLANK_REASON),
+        ("   ", BLANK_REASON),
+        (7, BLANK_REASON),
+        ("x" * 501, LONG_REASON),
+        ("first line\nsecond line", MULTILINE_REASON),
+        ("carriage\rreturn", MULTILINE_REASON),
+        ("a\ttab", MULTILINE_REASON),
+        ("a delete\x7f", MULTILINE_REASON),
+        ("a next line\x85", MULTILINE_REASON),
+        ("a line separator\u2028", MULTILINE_REASON),
+        ("a paragraph separator\u2029", MULTILINE_REASON),
+    ],
+    ids=[
+        "empty",
+        "blank",
+        "not-a-string",
+        "too-long",
+        "line-feed",
+        "carriage-return",
+        "tab",
+        "delete",
+        "next-line",
+        "line-separator",
+        "paragraph-separator",
+    ],
+)
+def test_a_forced_reason_must_be_one_short_line(reason, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        PromoteBuild(
+            repository=PRIVATE_REPOSITORY,
+            release=RELEASE,
+            build=BUILD,
+            forced_reason=reason,
+        )
+
+
+def test_a_forced_reason_of_the_longest_length_is_kept_unchanged():
+    from microcosm_emitter_interface import (
+        MAX_FORCED_REASON_CHARACTERS,
+        check_forced_reason,
+    )
+
+    longest = " Rückgängig — " + "x" * (MAX_FORCED_REASON_CHARACTERS - 14)
+    assert len(longest) == MAX_FORCED_REASON_CHARACTERS == 500
+    assert check_forced_reason(longest) is longest
+
+
+@pytest.mark.parametrize(
+    "digest",
+    ["A" * 64, "0" * 63, "", 64],
+    ids=["uppercase", "too-short", "empty", "not-a-string"],
+)
+def test_a_promotion_names_its_report_by_a_lowercase_sha256(digest):
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "verification_report_sha256 must be a lowercase hexadecimal digest."
+        ),
+    ):
+        PromoteBuild(
+            repository=PRIVATE_REPOSITORY,
+            release=RELEASE,
+            build=BUILD,
+            verification_report_sha256=digest,
+        )
+
+
+def test_the_report_path_is_in_the_build_folder():
+    from microcosm_emitter_interface import report_path
+
+    assert report_path(RELEASE, BUILD) == (
+        f"releases/{RELEASE}/{BUILD}/verification_report.json"
+    )

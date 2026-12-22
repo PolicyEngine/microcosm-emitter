@@ -38,10 +38,14 @@ from microcosm_emitter.huggingface.service.requests import (
     release_change_from_message,
 )
 from microcosm_emitter.huggingface.service.run_files import commit_run_files
-from microcosm_emitter.submissions.planning import wants_releases_record
+from microcosm_emitter.submissions.planning import (
+    is_publication,
+    wants_releases_record,
+)
 from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
 from microcosm_emitter_interface.publication import RELEASE_CHANGE
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
+from microcosm_emitter_interface.verification_reports import VERIFICATION_REPORT_ROLE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -61,12 +65,23 @@ REPOSITORY_LEASE_SECONDS = 120.0
 LEASE_RENEWAL_SECONDS = 30.0
 #: The job kinds this emitter delivers.
 DATASET_BUNDLE = "dataset_bundle"
+#: A release change that emitter releases before this kind existed would
+#: apply without what it needs, so it has a kind they never claim: a
+#: promotion naming its report or giving a reason (the report check, the
+#: commit description), a publication adding a report or giving a reason
+#: (the commit description), or a described publication that asks to make
+#: its build current (the ``releases.json`` kept for its collector row). It
+#: waits for an emitter that has this kind, and is stored as
+#: ``release_change`` once it settles.
+RELEASE_CHANGE_V2 = "release_change_v2"
+#: The two kinds of release-change job, which this emitter treats alike.
+RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2})
 SUPPORTED_JOB_KINDS = frozenset(
-    {DATASET_BUNDLE, STAGED_BUNDLE_DELETION, RELEASE_CHANGE}
+    {DATASET_BUNDLE, STAGED_BUNDLE_DELETION, *RELEASE_CHANGE_KINDS}
 )
 #: Job kinds that skip the spacing between commits: release changes are rare
 #: and a build waits for them. Bundles, their deletions and run files keep it.
-UNSPACED_JOB_KINDS = frozenset({RELEASE_CHANGE})
+UNSPACED_JOB_KINDS = RELEASE_CHANGE_KINDS
 CREDENTIAL_MISSING = "CREDENTIAL_MISSING"
 CREDENTIAL_MISSING_MESSAGE = (
     "Microcosm Hugging Face uploads are paused: no Hugging Face credential was "
@@ -109,6 +124,22 @@ class LeaseRenewal:
     lease_seconds: float
     renewal_seconds: float
     stop_requested: Callable[[], bool] = never_stop
+
+
+def release_change_kind(request: Mapping[str, Any]) -> str:
+    """Return the job kind a release change's queued request is queued under."""
+    files = request.get("files")
+    adds_report = isinstance(files, list) and any(
+        isinstance(item, dict) and item.get("role") == VERIFICATION_REPORT_ROLE
+        for item in files
+    )
+    needs_this_kind = (
+        "verification_report_sha256" in request
+        or "forced_reason" in request
+        or adds_report
+        or (is_publication(request) and wants_releases_record(request))
+    )
+    return RELEASE_CHANGE_V2 if needs_this_kind else RELEASE_CHANGE
 
 
 @dataclass(frozen=True)
@@ -451,7 +482,7 @@ class HuggingFaceDelivery:
             "attempts": job.attempts + 1,
             "repository": job.target,
         }
-        if job.kind == RELEASE_CHANGE:
+        if job.kind in RELEASE_CHANGE_KINDS:
             receipt.update(
                 message=result.message,
                 commit=result.revision,
@@ -478,6 +509,9 @@ class HuggingFaceDelivery:
             now=self.clock(),
             committed=result.committed,
             files=result.kept_files,
+            # Once settled it is listed as earlier releases list a landed
+            # change, so they still order their changes after it.
+            settled_kind=RELEASE_CHANGE if job.kind == RELEASE_CHANGE_V2 else None,
         )
 
     def _deliver_job(self, hub: DatasetRepository, held: HeldLeases) -> bool:
@@ -488,7 +522,7 @@ class HuggingFaceDelivery:
         current = None
         kept_files = None
         deleted_files = 0
-        if job.kind == RELEASE_CHANGE:
+        if job.kind in RELEASE_CHANGE_KINDS:
             outcome = self._release_outcome(hub, job)
             revision, message = outcome.commit, outcome.message
             current = outcome.current
@@ -574,9 +608,14 @@ class HuggingFaceDelivery:
         are ``published`` and set ``current`` (see ``sets_current``) count.
         """
         newest_requests: dict[str, float] = {}
-        for created_at, request in self.queue.requests_with_status(
-            repository, kind=RELEASE_CHANGE, status="published"
-        ):
+        landed = [
+            item
+            for kind in sorted(RELEASE_CHANGE_KINDS)
+            for item in self.queue.requests_with_status(
+                repository, kind=kind, status="published"
+            )
+        ]
+        for created_at, request in landed:
             try:
                 change = release_change_from_message(request)
             except RequestRefusedError:
@@ -598,7 +637,7 @@ class HuggingFaceDelivery:
                 raise AssertionError
             expired = (
                 expired_change(job.created_at, self.clock())
-                if job.kind == RELEASE_CHANGE
+                if job.kind in RELEASE_CHANGE_KINDS
                 else None
             )
             if expired is not None:

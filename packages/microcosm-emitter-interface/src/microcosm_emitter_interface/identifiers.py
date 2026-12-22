@@ -16,6 +16,8 @@ REPOSITORY_IDENTIFIER: Final = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
 )
 ROLE_IDENTIFIER: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+#: A SHA-256 digest as the requests give it: 64 lowercase hexadecimal digits.
+_SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
 #: Folders that only the release writer changes; staging never writes there.
 RESERVED_PREFIXES: Final = frozenset({"releases"})
 
