@@ -865,3 +865,29 @@ def test_a_repeat_of_a_build_made_current_by_a_later_promotion_reports_no_failur
     assert [entry["kind"] for entry in receipt["submissions"]] == [
         "calibration-diagnostics"
     ]
+
+
+def test_an_overtaken_publication_with_nothing_else_to_submit_is_skipped(
+    submitting_module,
+):
+    """It names no file the collector takes, and its commit left current alone."""
+    controls = submitting_module
+    message = publication(controls, make_current=True)
+    message["files"] = [
+        entry
+        for entry in message["files"]
+        if entry["role"] != "calibration_diagnostics"
+    ]
+    hand_over(controls, message)
+    another_machine_makes_its_build_current(controls, requested_at=controls.clock() + 1)
+
+    cycle(controls)
+
+    assert release_receipt(controls, message)["current"] == OTHER_BUILD
+    assert created_kinds(controls) == []
+    receipt = collector_receipt(controls, message)
+    assert (receipt["status"], receipt["error_code"], receipt["submissions"]) == (
+        "skipped",
+        "NOT_MADE_CURRENT",
+        [],
+    )
