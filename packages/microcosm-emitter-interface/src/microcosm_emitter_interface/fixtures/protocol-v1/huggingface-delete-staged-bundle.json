@@ -1,0 +1,18 @@
+{
+  "protocol_version": 1,
+  "module": "huggingface",
+  "kind": "query",
+  "sequence": 20,
+  "body": {
+    "protocol_version": 1,
+    "command": "delete_staged_bundle",
+    "request_id": "fixture-request",
+    "repository": "policyengine/fixture-private",
+    "prefix": "staged",
+    "run_id": "fixture-run-deleted",
+    "inventory_name": "staged_manifest.json"
+  },
+  "response_keys": [
+    "receipt"
+  ]
+}

@@ -1,8 +1,9 @@
 """Delivery cycles: at most one Hugging Face commit per repository per cycle.
 
 Each cycle finds the repositories with work due, leases each one, and makes
-one commit: a due job (a dataset bundle or a release change), or every
-pending staging run file of that repository at once. The module runs the
+one commit: a due job (a dataset bundle, the deletion of a staged bundle or a
+release change), or every pending staging run file of that repository at
+once. The module runs the
 run-file cycle on the host's thread and each job kind's cycle on its own
 worker thread (see ``workers``), so a long upload holds only its own
 repository. Failures keep the work queued and back off; nothing here raises
@@ -20,6 +21,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from microcosm_emitter.huggingface.service.bundles import stage_bundle
+from microcosm_emitter.huggingface.service.deletions import (
+    DeletionOutcome,
+    delete_staged_bundle,
+)
 from microcosm_emitter.huggingface.service.hub import UPLOAD_FAILED, DatasetRepository
 from microcosm_emitter.huggingface.service.releases import (
     ReleaseOutcome,
@@ -29,6 +34,7 @@ from microcosm_emitter.huggingface.service.releases import (
 )
 from microcosm_emitter.huggingface.service.requests import (
     RequestRefusedError,
+    deletion_from_message,
     release_change_from_message,
 )
 from microcosm_emitter.huggingface.service.run_files import commit_run_files
@@ -36,6 +42,7 @@ from microcosm_emitter.submissions.planning import (
     is_publication,
     wants_releases_record,
 )
+from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
 from microcosm_emitter_interface.publication import RELEASE_CHANGE
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
 from microcosm_emitter_interface.verification_reports import VERIFICATION_REPORT_ROLE
@@ -69,9 +76,11 @@ DATASET_BUNDLE = "dataset_bundle"
 RELEASE_CHANGE_V2 = "release_change_v2"
 #: The two kinds of release-change job, which this emitter treats alike.
 RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2})
-SUPPORTED_JOB_KINDS = frozenset({DATASET_BUNDLE, *RELEASE_CHANGE_KINDS})
+SUPPORTED_JOB_KINDS = frozenset(
+    {DATASET_BUNDLE, STAGED_BUNDLE_DELETION, *RELEASE_CHANGE_KINDS}
+)
 #: Job kinds that skip the spacing between commits: release changes are rare
-#: and a build waits for them. Bundles and run files keep it.
+#: and a build waits for them. Bundles, their deletions and run files keep it.
 UNSPACED_JOB_KINDS = RELEASE_CHANGE_KINDS
 CREDENTIAL_MISSING = "CREDENTIAL_MISSING"
 CREDENTIAL_MISSING_MESSAGE = (
@@ -88,6 +97,14 @@ UPLOAD_FAILED_MESSAGE = (
 def never_stop() -> bool:
     """Return ``False``: the stop check of a cycle that no worker runs."""
     return False
+
+
+def queued_folder(request: Mapping[str, Any]) -> str:
+    """Return a queued deletion's ``<prefix>/<run_id>``, or ``""`` without both."""
+    prefix, run_id = request.get("prefix"), request.get("run_id")
+    if isinstance(prefix, str) and isinstance(run_id, str):
+        return f"{prefix}/{run_id}"
+    return ""
 
 
 def iso_timestamp(seconds: float) -> str:
@@ -144,8 +161,9 @@ class _JobResult:
     """One attempt at a job, as its receipt and the queue record it.
 
     ``revision`` is the attempt's commit; ``message`` and ``current`` are
-    recorded only for a release change. ``kept_files`` are kept with the
-    hand-over for its other destinations, outside the receipt.
+    recorded only for a release change, and ``deleted_files`` only for a
+    deletion. ``kept_files`` are kept with the hand-over for its other
+    destinations, outside the receipt.
     """
 
     status: str
@@ -156,6 +174,7 @@ class _JobResult:
     message: str | None = None
     current: str | None = None
     kept_files: Mapping[str, bytes] | None = None
+    deleted_files: int = 0
 
 
 class HeldLeases:
@@ -471,6 +490,12 @@ class HuggingFaceDelivery:
                 build=job.request["build"],
                 current=result.current,
             )
+        elif job.kind == STAGED_BUNDLE_DELETION:
+            receipt.update(
+                folder=queued_folder(job.request),
+                revision=result.revision,
+                deleted_files=result.deleted_files,
+            )
         else:
             receipt.update(
                 revision=result.revision,
@@ -496,6 +521,7 @@ class HuggingFaceDelivery:
             raise AssertionError(error_message)
         current = None
         kept_files = None
+        deleted_files = 0
         if job.kind in RELEASE_CHANGE_KINDS:
             outcome = self._release_outcome(hub, job)
             revision, message = outcome.commit, outcome.message
@@ -508,6 +534,10 @@ class HuggingFaceDelivery:
                 # Its collector row submits the releases.json at the
                 # receipt's commit, which the writer had in hand.
                 kept_files = {RELEASES_RECORD_PATH: outcome.record}
+        elif job.kind == STAGED_BUNDLE_DELETION:
+            outcome = self._deletion_outcome(hub, job)
+            revision, message = outcome.revision, None
+            deleted_files = outcome.deleted_files
         else:
             outcome = stage_bundle(hub, job.request, job.files)
             revision, message = outcome.revision, None
@@ -530,9 +560,27 @@ class HuggingFaceDelivery:
                 message=message,
                 current=current,
                 kept_files=kept_files,
+                deleted_files=deleted_files,
             ),
         )
         return outcome.committed
+
+    @staticmethod
+    def _deletion_outcome(hub: DatasetRepository, job: ClaimedJob) -> DeletionOutcome:
+        """Delete a queued staged bundle; ``failed`` if its request is unusable.
+
+        A request is unusable when it cannot be read back or names another
+        repository than its job's.
+        """
+        try:
+            request = deletion_from_message(job.request)
+        except RequestRefusedError as refusal:
+            return DeletionOutcome("failed", refusal.code)
+        # The deletion is delivered to the row's repository, so a request
+        # naming another one is never applied there.
+        if request.repository != job.target:
+            return DeletionOutcome("failed", "INVALID_REQUEST")
+        return delete_staged_bundle(hub, request)
 
     def _release_outcome(
         self, hub: DatasetRepository, job: ClaimedJob

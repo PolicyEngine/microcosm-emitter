@@ -5,9 +5,9 @@ answers with its receipt. Commits happen on worker threads:
 
 - staging run-file commits, and the commit at shutdown, on the host's worker
   thread (``tick`` and ``close``);
-- dataset bundle uploads and release changes, which can take minutes, each
-  on the module's own ``DeliveryWorker``, so they never delay those (see
-  ``workers``).
+- dataset bundle uploads (and deletions of staged bundles, on the same
+  worker) and release changes, which can take minutes, each on the module's
+  own ``DeliveryWorker``, so they never delay those (see ``workers``).
 """
 
 from __future__ import annotations
@@ -25,6 +25,10 @@ from microcosm_emitter.core.collector_origin import (
     configured_collector_origin,
 )
 from microcosm_emitter.host.constants import TICK_SECONDS
+from microcosm_emitter.huggingface.service.deletions import (
+    BUNDLE_HAND_OVER_PENDING,
+    deletion_receipt,
+)
 from microcosm_emitter.huggingface.service.delivery import (
     CREDENTIAL_MISSING,
     DATASET_BUNDLE,
@@ -45,6 +49,7 @@ from microcosm_emitter.huggingface.service.releases import (
 from microcosm_emitter.huggingface.service.requests import (
     RequestRefusedError,
     copy_publication_files,
+    parse_delete_staged_bundle,
     parse_release_change,
     parse_stage_dataset_bundle,
     parse_stage_run_files,
@@ -68,6 +73,7 @@ from microcosm_emitter.submissions.planning import (
     wants_collector_submission,
     wants_releases_record,
 )
+from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
 from microcosm_emitter_interface.identifiers import repository_identifier
 from microcosm_emitter_interface.publication import RELEASE_CHANGE, PublishRelease
 
@@ -75,6 +81,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from microcosm_emitter.host.contracts import JsonObject, ModuleContext
+    from microcosm_emitter_interface.bundles import DeleteStagedBundle
 
 #: A read-back of a run with no file this emitter committed: nothing to compare.
 NO_COMMITTED_FILES = "NO_COMMITTED_FILES"
@@ -223,15 +230,16 @@ class HuggingFaceModule:
     ) -> dict[str, DeliveryWorker]:
         """One worker per kind of upload that can take minutes.
 
-        Collector submissions get their own: a slow or stalled submission
-        never delays a Hugging Face commit, the commit at shutdown or a
-        read-back.
+        Deletions of staged bundles go on the bundle worker. Collector
+        submissions get their own: a slow or stalled submission never delays
+        a Hugging Face commit, the commit at shutdown or a read-back.
         """
         workers = {
             DATASET_BUNDLE: DeliveryWorker(
                 "dataset-bundles",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({DATASET_BUNDLE}), stop_requested=stop_requested
+                    frozenset({DATASET_BUNDLE, STAGED_BUNDLE_DELETION}),
+                    stop_requested=stop_requested,
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,
@@ -317,6 +325,7 @@ class HuggingFaceModule:
             "run_files_receipt": ("receipt", self._run_files_receipt),
             "read_back_run_files": ("read_back", self._read_back_run_files),
             "stage_dataset_bundle": ("receipt", self._stage_dataset_bundle),
+            "delete_staged_bundle": ("receipt", self._delete_staged_bundle),
             "handover_receipt": ("receipt", self._handover_receipt),
             "collector_submission_receipt": (
                 "receipt",
@@ -382,6 +391,60 @@ class HuggingFaceModule:
                 lambda: hand_over.copied,
             )
         return receipt
+
+    def _delete_staged_bundle(self, message: JsonObject) -> dict[str, Any]:
+        """Queue the deletion of a staged bundle's folder, or refuse it.
+
+        A new deletion is refused while a bundle hand-over for the same
+        folder is pending on this machine; a deletion already queued returns
+        its receipt. Nothing goes to the collector.
+        """
+        if self.queue is None:
+            raise AssertionError
+        try:
+            hand_over = parse_delete_staged_bundle(message)
+        except RequestRefusedError as refusal:
+            repository = message.get("repository")
+            return deletion_receipt(
+                "refused",
+                error_code=refusal.code,
+                repository=repository if isinstance(repository, str) else "",
+            )
+        deletion = hand_over.deletion
+        receipt = deletion_receipt(
+            "pending",
+            handover_id=hand_over.handover_id,
+            repository=deletion.repository,
+            folder=deletion.folder,
+        )
+        if self.queue.job_receipt(
+            hand_over.handover_id
+        ) is None and self._bundle_hand_over_pending(deletion):
+            return {
+                **receipt,
+                "status": "refused",
+                "error_code": BUNDLE_HAND_OVER_PENDING,
+            }
+        return self.queue.enqueue_job(
+            handover_id=hand_over.handover_id,
+            kind=STAGED_BUNDLE_DELETION,
+            target=deletion.repository,
+            request=hand_over.request,
+            receipt=receipt,
+            now=self.clock(),
+        )
+
+    def _bundle_hand_over_pending(self, deletion: DeleteStagedBundle) -> bool:
+        """Whether a bundle for the deletion's folder is still pending here."""
+        if self.queue is None:
+            raise AssertionError
+        return any(
+            request.get("prefix") == deletion.prefix
+            and request.get("run_id") == deletion.run_id
+            for _, request in self.queue.requests_with_status(
+                deletion.repository, kind=DATASET_BUNDLE, status="pending"
+            )
+        )
 
     def _queue_for_collector(
         self,

@@ -7,6 +7,7 @@ checks every request it receives with the same functions.
 from __future__ import annotations
 
 import re
+import uuid
 from pathlib import PurePosixPath
 from typing import Final
 
@@ -19,6 +20,11 @@ ROLE_IDENTIFIER: Final = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
 #: Folders that only the release writer changes; staging never writes there.
 RESERVED_PREFIXES: Final = frozenset({"releases"})
+
+
+def new_request_id() -> str:
+    """Return a new random identifier for one request that is applied once."""
+    return uuid.uuid4().hex
 
 
 def safe_identifier(value: object, *, label: str) -> str:

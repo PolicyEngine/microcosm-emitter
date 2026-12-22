@@ -9,7 +9,11 @@ from typing import Any
 import pytest
 
 import microcosm_emitter_interface
-from microcosm_emitter_interface.bundles import BundleFile, StageDatasetBundle
+from microcosm_emitter_interface.bundles import (
+    BundleFile,
+    DeleteStagedBundle,
+    StageDatasetBundle,
+)
 from microcosm_emitter_interface.client import EmitterClient
 from microcosm_emitter_interface.launcher import EmitterProcess
 from microcosm_emitter_interface.orrery import OrrerySettings
@@ -359,6 +363,17 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
                 directory,
                 fixture_name="huggingface-stage-dataset-bundle-with-report",
                 run_id="fixture-run-reported",
+            )
+        )
+    ),
+    # Its run ID is no bundle fixture's, so the module, which answers every
+    # query fixture in order, finds no pending bundle for its folder.
+    "huggingface-delete-staged-bundle": lambda client, directory: (
+        client.delete_staged_bundle(
+            DeleteStagedBundle(
+                repository=FIXTURE_PRIVATE_REPOSITORY,
+                run_id="fixture-run-deleted",
+                request_id="fixture-request",
             )
         )
     ),

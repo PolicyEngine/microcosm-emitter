@@ -75,6 +75,9 @@ RELEASED_FIXTURE_DIGESTS = {
     "protocol-v1/huggingface-check-write-access.json": (
         "750b7eb8c7c9ea4112bb60560522d3b1591c6c9838239a5a54d72f90c095a631"
     ),
+    "protocol-v1/huggingface-delete-staged-bundle.json": (
+        "f1473e1020ebe004d430a6ab6576a82cf051316d1f852fa5c1c76894bb3db8c5"
+    ),
     "protocol-v1/huggingface-handover-receipt.json": (
         "e3d6735361da9326ce9c1aeb893d1c644a749e574ded8c1f2f2071f12e00ca09"
     ),
