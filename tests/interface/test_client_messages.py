@@ -54,7 +54,7 @@ def fixture_publication(
     """
     fixture = fixtures_by_name()[fixture_name]
     recorded = materialize(fixture, directory=directory, spool_path=Path("unused"))
-    described = {} if collector is None else {"collector": collector}
+    described: dict[str, Any] = {} if collector is None else {"collector": collector}
     return PublishRelease(
         repository=FIXTURE_PRIVATE_REPOSITORY,
         release="fixture-release",
@@ -89,6 +89,44 @@ def described_record_change(
         collector=CollectorProvenance(
             country_code="UK",
             build_id="fixture-build",
+            licensed_data=True,
+            release="fixture-release",
+        ),
+    )
+
+
+#: The SHA-256 of the verification report the ``-with-report`` fixtures hand
+#: over, ``{"kind":"verification_report"}``, which the promotion fixtures name.
+FIXTURE_REPORT_SHA256 = (
+    "bd3ba542519766a77754c2da128f62ca06cde025ec92632edb80e92acba9505b"
+)
+FIXTURE_FORCED_REASON = "Approved by the release owner after review."
+
+
+def reported_promotion(*, forced: bool) -> PromoteBuild:
+    """Return the promotion its ``-with-report`` or ``-forced`` fixture records.
+
+    Both name the report's SHA-256; the forced one also gives a reason, and
+    the other names collector provenance.
+    """
+    if forced:
+        return PromoteBuild(
+            repository=FIXTURE_PRIVATE_REPOSITORY,
+            release="fixture-release",
+            build="fixture-build-reported",
+            request_id="fixture-request-forced",
+            verification_report_sha256=FIXTURE_REPORT_SHA256,
+            forced_reason=FIXTURE_FORCED_REASON,
+        )
+    return PromoteBuild(
+        repository=FIXTURE_PRIVATE_REPOSITORY,
+        release="fixture-release",
+        build="fixture-build-reported",
+        request_id="fixture-request-reported",
+        verification_report_sha256=FIXTURE_REPORT_SHA256,
+        collector=CollectorProvenance(
+            country_code="UK",
+            build_id="fixture-build-reported",
             licensed_data=True,
             release="fixture-release",
         ),
@@ -315,6 +353,15 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
             )
         )
     ),
+    "huggingface-stage-dataset-bundle-with-report": lambda client, directory: (
+        client.stage_dataset_bundle(
+            fixture_bundle(
+                directory,
+                fixture_name="huggingface-stage-dataset-bundle-with-report",
+                run_id="fixture-run-reported",
+            )
+        )
+    ),
     "huggingface-handover-receipt": lambda client, directory: (
         client.dataset_bundle_receipt("fixture-handover")
     ),
@@ -344,6 +391,20 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
             wait_seconds=0,
         )
     ),
+    "huggingface-publish-release-with-report": lambda client, directory: (
+        client.publish_release(
+            dataclasses.replace(
+                fixture_publication(
+                    directory,
+                    fixture_name="huggingface-publish-release-with-report",
+                    build="fixture-build-reported",
+                    request_id="fixture-request-reported",
+                ),
+                forced_reason=FIXTURE_FORCED_REASON,
+            ),
+            wait_seconds=0,
+        )
+    ),
     "huggingface-promote-build": lambda client, directory: client.promote_build(
         PromoteBuild(
             repository=FIXTURE_PRIVATE_REPOSITORY,
@@ -367,6 +428,12 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
     ),
     "huggingface-withdraw-build-with-collector": lambda client, directory: (
         client.withdraw_build(described_record_change(WithdrawBuild), wait_seconds=0)
+    ),
+    "huggingface-promote-build-with-report": lambda client, directory: (
+        client.promote_build(reported_promotion(forced=False), wait_seconds=0)
+    ),
+    "huggingface-promote-build-forced": lambda client, directory: client.promote_build(
+        reported_promotion(forced=True), wait_seconds=0
     ),
     "huggingface-read-back-run-files": lambda client, directory: (
         client.read_back_run_files(

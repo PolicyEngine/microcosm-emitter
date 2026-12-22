@@ -171,3 +171,67 @@ def test_client_without_the_module_reports_unavailable(tmp_path, in_thread_emitt
         request.handover_id(),
     )
     assert client.check_write_access(PRIVATE_REPOSITORY)["status"] == "unavailable"
+
+
+#: A verification report's bytes; the interface never reads them.
+REPORT = b'{"kind": "verification_report"}'
+
+
+def test_a_bundle_carries_one_verification_report(tmp_path):
+    from microcosm_emitter_interface import (
+        VERIFICATION_REPORT_FILE_NAME,
+        VERIFICATION_REPORT_ROLE,
+    )
+    from microcosm_emitter_interface.bundles import SIDECAR_ROLES
+
+    report = bundle_file(
+        tmp_path, VERIFICATION_REPORT_FILE_NAME, VERIFICATION_REPORT_ROLE, REPORT
+    )
+    request = StageDatasetBundle(
+        repository=PRIVATE_REPOSITORY,
+        run_id="uk-run-1",
+        files=(*minimal_bundle(tmp_path), report),
+    )
+
+    assert (VERIFICATION_REPORT_ROLE, VERIFICATION_REPORT_FILE_NAME) == (
+        "verification_report",
+        "verification_report.json",
+    )
+    # An output, so it is uploaded and compared with the outputs.
+    assert VERIFICATION_REPORT_ROLE not in SIDECAR_ROLES
+    assert request.message()["files"][-1] == {
+        "name": "verification_report.json",
+        "role": "verification_report",
+        "local_path": str(report.local_path.resolve()),
+        "sha256": hashlib.sha256(REPORT).hexdigest(),
+        "bytes": len(REPORT),
+    }
+
+
+@pytest.mark.parametrize(
+    ("report_names", "message"),
+    [
+        (
+            ("verification_report.json", "verification_report_copy.json"),
+            "A bundle has at most one verification_report file.",
+        ),
+        (
+            ("report.json",),
+            "A bundle's verification_report file is named verification_report.json.",
+        ),
+    ],
+    ids=["two-reports", "renamed-report"],
+)
+def test_bundles_with_two_reports_or_a_renamed_report_cannot_be_built(
+    tmp_path, report_names, message
+):
+    reports = tuple(
+        bundle_file(tmp_path, name, "verification_report", REPORT)
+        for name in report_names
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        StageDatasetBundle(
+            repository=PRIVATE_REPOSITORY,
+            run_id="uk-run-1",
+            files=(*minimal_bundle(tmp_path), *reports),
+        )
