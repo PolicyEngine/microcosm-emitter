@@ -497,3 +497,49 @@ def test_a_queued_deletion_that_cannot_be_read_back_fails(hugging_face_module):
     )
     assert head(controls) == before
     assert create_commit_calls(controls) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "folder"),
+    [
+        ({"prefix": None}, ""),
+        ({"run_id": None}, ""),
+        ({"repository": "policyengine/another-repository"}, "staged/uk-run-1"),
+    ],
+    ids=["no-prefix", "no-run-id", "another-repository"],
+)
+def test_a_queued_deletion_that_does_not_match_its_row_fails(
+    hugging_face_module, change, folder
+):
+    # A queued row missing a folder field, or whose request names another
+    # repository than the row's, settles as failed and deletes nothing.
+    controls = hugging_face_module
+    write_bundle(controls)
+    before = head(controls)
+    message = DeleteStagedBundle(
+        repository=PRIVATE_REPOSITORY, run_id="uk-run-1"
+    ).message()
+    request = {
+        key: value for key, value in {**message, **change}.items() if value is not None
+    }
+    controls.module.queue.enqueue_job(
+        handover_id="queued-deletion",
+        kind=STAGED_BUNDLE_DELETION,
+        target=PRIVATE_REPOSITORY,
+        request=request,
+        receipt={"handover_id": "queued-deletion", "status": "pending"},
+        now=controls.module.clock(),
+    )
+    cycle(controls)
+    assert receipt_of(controls, "queued-deletion") == {
+        "handover_id": "queued-deletion",
+        "status": "failed",
+        "error_code": "INVALID_REQUEST",
+        "attempts": 1,
+        "repository": PRIVATE_REPOSITORY,
+        "folder": folder,
+        "revision": None,
+        "deleted_files": 0,
+    }
+    assert head(controls) == before
+    assert create_commit_calls(controls) == []
