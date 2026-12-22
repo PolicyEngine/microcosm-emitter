@@ -211,9 +211,9 @@ class CollectorDelivery:
     def _next_other_run(self) -> _RunKey | None:
         """Take the next other run off the front of the line.
 
-        A run that still has events afterwards joins the end again, whatever
-        the collector answered, so every run gets its turn. Runs join in the
-        order they were last written to, idle longest first.
+        A run that still has events afterwards joins the end again, so every run
+        gets its turn, unless the collector refused its events for good. Runs
+        join in the order they were last written to, idle longest first.
         """
         pending = [
             run
