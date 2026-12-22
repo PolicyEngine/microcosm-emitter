@@ -174,6 +174,21 @@ class DatasetRepository:
             raise RuntimeError(error_message)
         return oid.strip()
 
+    def delete_folder(self, path: str, *, message: str, parent_commit: str) -> str:
+        """Delete every file under the folder ``path`` in one commit.
+
+        The commit is pinned to ``parent_commit``, so a concurrent write fails
+        with a conflict (see ``is_parent_conflict``). Returns the new
+        revision. The files stay in the repository's history and storage.
+        """
+        from huggingface_hub import CommitOperationDelete
+
+        return self.commit(
+            [CommitOperationDelete(path_in_repo=f"{path}/", is_folder=True)],
+            message=message,
+            parent_commit=parent_commit,
+        )
+
     def download(self, path_in_repo: str, *, revision: str | None = None) -> bytes:
         """Download ``path_in_repo`` at ``revision`` and return its bytes.
 

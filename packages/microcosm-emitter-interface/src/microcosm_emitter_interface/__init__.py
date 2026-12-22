@@ -3,7 +3,14 @@
 Importing this package starts no process and opens no socket or file.
 """
 
-from microcosm_emitter_interface.bundles import BundleFile, StageDatasetBundle
+from microcosm_emitter_interface.bundles import (
+    STAGED_BUNDLE_DELETION,
+    BundleFile,
+    DeleteStagedBundle,
+    StageDatasetBundle,
+    StagedBundleDeletionReceipt,
+    unavailable_deletion_receipt,
+)
 from microcosm_emitter_interface.client import EmitterClient, RequestFailure
 from microcosm_emitter_interface.commands import (
     CommandFailure,
@@ -44,9 +51,11 @@ __all__ = [
     "COMMAND_ENVIRONMENT_VARIABLE",
     "DEFAULT_COMMAND",
     "PROTOCOL_VERSION",
+    "STAGED_BUNDLE_DELETION",
     "BundleFile",
     "CollectorProvenance",
     "CommandFailure",
+    "DeleteStagedBundle",
     "EmitterClient",
     "EmitterStartupError",
     "EmitterStatus",
@@ -61,6 +70,7 @@ __all__ = [
     "RunFile",
     "StageDatasetBundle",
     "StageRunFiles",
+    "StagedBundleDeletionReceipt",
     "TelemetryRun",
     "TelemetrySettings",
     "TelemetryToken",
@@ -70,4 +80,5 @@ __all__ = [
     "emitter_status",
     "emitter_version",
     "telemetry_token",
+    "unavailable_deletion_receipt",
 ]

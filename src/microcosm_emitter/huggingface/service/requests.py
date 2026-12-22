@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Any
 
 from microcosm_emitter.compatibility import SUPPORTED_PROTOCOL_VERSIONS
 from microcosm_emitter_interface.bundles import (
+    STAGED_BUNDLE_DELETION,
     BundleFile,
+    DeleteStagedBundle,
     StageDatasetBundle,
     handover_identifier,
 )
@@ -318,6 +320,51 @@ def parse_stage_dataset_bundle(message: Mapping[str, Any]) -> BundleHandOver:
         remote_prefix=request.remote_prefix,
         request=dict(canonical.items()),
         copied=copied,
+    )
+
+
+@dataclass(frozen=True)
+class DeletionHandOver:
+    """A checked ``delete_staged_bundle`` request and its queued message."""
+
+    handover_id: str
+    deletion: DeleteStagedBundle
+    #: The validated request's own message, which is what is queued.
+    request: dict[str, Any]
+
+
+def deletion_from_message(message: Mapping[str, Any]) -> DeleteStagedBundle:
+    """Return the deletion a message describes; ``RequestRefusedError`` if invalid.
+
+    The worker rebuilds the deletion from the queued message with it too.
+    """
+    require_supported_version(message)
+    try:
+        return DeleteStagedBundle(
+            repository=message.get("repository"),
+            run_id=message.get("run_id"),
+            prefix=message.get("prefix"),
+            inventory_name=message.get("inventory_name"),
+            request_id=message.get("request_id"),
+            commit_message=message.get("commit_message"),
+        )
+    except (ValueError, TypeError):
+        refusal_code = "INVALID_REQUEST"
+        raise RequestRefusedError(refusal_code) from None
+
+
+def parse_delete_staged_bundle(message: Mapping[str, Any]) -> DeletionHandOver:
+    """Check a deletion with the interface's rules.
+
+    The queued request is the validated deletion's own message, so keys the
+    rules do not know never reach the queue or the hand-over identifier.
+    """
+    deletion = deletion_from_message(message)
+    canonical = deletion.message()
+    return DeletionHandOver(
+        handover_id=handover_identifier(STAGED_BUNDLE_DELETION, canonical),
+        deletion=deletion,
+        request=canonical,
     )
 
 

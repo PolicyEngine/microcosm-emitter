@@ -27,7 +27,6 @@ withdrawal or a refused change once its cause is gone.
 from __future__ import annotations
 
 import re
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
@@ -35,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 from microcosm_emitter_interface.bundles import handover_identifier
 from microcosm_emitter_interface.identifiers import (
     bare_file_name,
+    new_request_id,
     repository_identifier,
     role_identifier,
     safe_identifier,
@@ -84,11 +84,6 @@ class ReleaseFile:
         ):
             error_message = "bytes must be a nonnegative integer."
             raise ValueError(error_message)
-
-
-def new_request_id() -> str:
-    """Return a new random identifier for one release change request."""
-    return uuid.uuid4().hex
 
 
 def _check_reference(
