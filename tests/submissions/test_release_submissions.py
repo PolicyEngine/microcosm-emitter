@@ -962,3 +962,27 @@ def test_a_repeat_of_a_publication_an_earlier_release_queued_prints_no_error(
     hand_over(controls, message)
 
     assert "could not be queued for the collector" not in capsys.readouterr().err
+
+
+def test_an_earlier_release_leaves_a_publication_that_adds_a_report(
+    submitting_module,
+):
+    """Its commit's description names the report, which earlier releases omit."""
+    controls = submitting_module
+    with_report = publication(
+        controls,
+        collector=None,
+        extra_files={
+            "verification_report.json": ("verification_report", b'{"checks": []}')
+        },
+    )
+    hand_over(controls, with_report)
+
+    claim = controls.module.queue.claim_job(
+        PRIVATE_REPOSITORY,
+        now=controls.clock(),
+        lease_seconds=120,
+        kinds=["release_change"],
+    )
+
+    assert claim is None
