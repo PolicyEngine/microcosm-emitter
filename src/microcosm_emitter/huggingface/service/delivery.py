@@ -84,6 +84,14 @@ def never_stop() -> bool:
     return False
 
 
+def queued_folder(request: Mapping[str, Any]) -> str:
+    """Return a queued deletion's ``<prefix>/<run_id>``, or ``""`` without both."""
+    prefix, run_id = request.get("prefix"), request.get("run_id")
+    if isinstance(prefix, str) and isinstance(run_id, str):
+        return f"{prefix}/{run_id}"
+    return ""
+
+
 def iso_timestamp(seconds: float) -> str:
     """Microcosm ``staging._now()`` format, at ``seconds``."""
     return datetime.fromtimestamp(seconds, UTC).replace(microsecond=0).isoformat()
@@ -453,7 +461,7 @@ class HuggingFaceDelivery:
             )
         elif job.kind == STAGED_BUNDLE_DELETION:
             receipt.update(
-                folder=f"{job.request['prefix']}/{job.request['run_id']}",
+                folder=queued_folder(job.request),
                 revision=result.revision,
                 deleted_files=result.deleted_files,
             )
@@ -525,11 +533,19 @@ class HuggingFaceDelivery:
 
     @staticmethod
     def _deletion_outcome(hub: DatasetRepository, job: ClaimedJob) -> DeletionOutcome:
-        """Delete a queued staged bundle; ``failed`` if its request cannot be read."""
+        """Delete a queued staged bundle; ``failed`` if its request is unusable.
+
+        A request is unusable when it cannot be read back or names another
+        repository than its job's.
+        """
         try:
             request = deletion_from_message(job.request)
         except RequestRefusedError as refusal:
             return DeletionOutcome("failed", refusal.code)
+        # The deletion is delivered to the row's repository, so a request
+        # naming another one is never applied there.
+        if request.repository != job.target:
+            return DeletionOutcome("failed", "INVALID_REQUEST")
         return delete_staged_bundle(hub, request)
 
     def _release_outcome(

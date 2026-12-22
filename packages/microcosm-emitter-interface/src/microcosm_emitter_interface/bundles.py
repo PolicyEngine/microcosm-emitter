@@ -344,7 +344,8 @@ class StagedBundleDeletionReceipt(TypedDict):
     ``NOT_A_STAGED_BUNDLE`` means the folder holds no inventory file of the
     given name, and nothing was deleted. ``failed`` with ``INVALID_REQUEST``
     or ``UNSUPPORTED_PROTOCOL_VERSION`` is a queued request the emitter could
-    not read back. While ``pending``,
+    not read back, or one naming another repository than its queued job's.
+    While ``pending``,
     ``error_code`` holds the last attempt's failure:
     ``REPOSITORY_UNAVAILABLE``, ``UPLOAD_FAILED`` or ``CREDENTIAL_MISSING``.
     """
