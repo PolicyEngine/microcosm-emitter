@@ -986,3 +986,21 @@ def test_an_earlier_release_leaves_a_publication_that_adds_a_report(
     )
 
     assert claim is None
+
+
+def test_a_landed_change_of_the_new_kind_is_listed_for_earlier_releases(
+    submitting_module,
+):
+    """Earlier releases order changes to ``current`` by ``release_change`` rows."""
+    controls = submitting_module
+    made_current = publication(controls, make_current=True)
+    hand_over(controls, made_current)
+    controls.module.delivery.run_cycle()
+
+    landed = controls.module.queue.requests_with_status(
+        PRIVATE_REPOSITORY, kind="release_change", status="published"
+    )
+
+    assert [request["request_id"] for _, request in landed] == [
+        made_current["request_id"]
+    ]
