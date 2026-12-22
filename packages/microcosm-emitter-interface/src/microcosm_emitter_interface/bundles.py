@@ -404,10 +404,14 @@ def unavailable_bundle_receipt(request: StageDatasetBundle) -> DatasetBundleRece
 def unavailable_deletion_receipt(
     request: DeleteStagedBundle,
 ) -> StagedBundleDeletionReceipt:
-    """No emitter accepted the deletion, so nothing was deleted: ``unavailable``.
+    """No emitter answered the deletion with a receipt: ``unavailable``.
 
-    Unlike a bundle's, the request holds only checked strings, so its
-    hand-over identifier can always be computed.
+    Without the ``huggingface`` module, or from an emitter released before
+    deletions, nothing was queued. After a timeout the emitter may still have
+    queued it: ``EmitterClient.staged_bundle_deletion_receipt`` with this
+    receipt's ``handover_id`` shows its state. Unlike a bundle's, the
+    request holds only checked strings, so its hand-over identifier can
+    always be computed.
     """
     return {
         "handover_id": request.handover_id(),

@@ -549,8 +549,11 @@ class EmitterClient:
         or after it settles if that happens within ``wait_seconds``. Without
         the ``huggingface`` module, or from an emitter released before
         deletions, which refuses the command, the receipt is ``unavailable``
-        and nothing is deleted. A deletion is a commit only: the bundle's
-        files stay in the repository's history and in its storage.
+        and nothing is deleted. An ``unavailable`` receipt after a timeout can
+        follow a deletion the emitter still queued, so read
+        ``staged_bundle_deletion_receipt`` with its ``handover_id`` before
+        treating the folder as present. A deletion is a commit only: the
+        bundle's files stay in the repository's history and in its storage.
         """
         response = self._query(
             HUGGING_FACE_MODULE,
