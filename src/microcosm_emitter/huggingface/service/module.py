@@ -28,7 +28,9 @@ from microcosm_emitter.host.constants import TICK_SECONDS
 from microcosm_emitter.huggingface.service.delivery import (
     CREDENTIAL_MISSING,
     DATASET_BUNDLE,
+    RELEASE_CHANGE_KINDS,
     HuggingFaceDelivery,
+    release_change_kind,
 )
 from microcosm_emitter.huggingface.service.hub import (
     DatasetRepository,
@@ -239,7 +241,7 @@ class HuggingFaceModule:
             RELEASE_CHANGE: DeliveryWorker(
                 "release-changes",
                 lambda stop_requested: delivery.job_cycle(
-                    frozenset({RELEASE_CHANGE}), stop_requested=stop_requested
+                    RELEASE_CHANGE_KINDS, stop_requested=stop_requested
                 ),
                 interval_seconds=self.worker_interval_seconds,
                 on_error=self._worker_error,
@@ -472,7 +474,7 @@ class HuggingFaceModule:
             self._queue_for_collector(hand_over.handover_id, hand_over.request, copies)
         receipt = self.queue.enqueue_job(
             handover_id=hand_over.handover_id,
-            kind=RELEASE_CHANGE,
+            kind=release_change_kind(hand_over.request),
             target=hand_over.repository,
             request=hand_over.request,
             receipt={
@@ -488,6 +490,7 @@ class HuggingFaceModule:
                 "current": None,
             },
             now=self.clock(),
+            equivalent_kinds=RELEASE_CHANGE_KINDS,
         )
         if for_collector and not collector_first:
             self._queue_for_collector(hand_over.handover_id, hand_over.request, copies)

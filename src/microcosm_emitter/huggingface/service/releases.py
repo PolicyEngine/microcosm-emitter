@@ -180,9 +180,9 @@ class ReleaseOutcome:
     ``None`` when the release has no current build. ``record`` is the
     ``releases.json`` at ``commit`` when the writer wrote it there, or found
     it already as the change would write it (see ``_found_unchanged``), or,
-    for a publication found already published, the one at the commit that
-    added its folder (see ``_already_published``). It is ``None`` on every
-    other status.
+    for a described publication with ``make_current`` found already
+    published, the one at the commit that added its folder (see
+    ``_already_published``). It is ``None`` on every other status.
     """
 
     status: ReleaseStatus

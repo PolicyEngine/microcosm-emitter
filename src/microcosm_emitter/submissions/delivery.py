@@ -283,6 +283,7 @@ class CollectorSubmissionDelivery:
             destination=DESTINATION_COLLECTOR,
             files=files,
             equivalent_targets=self.equivalent_targets,
+            equivalent_kinds=COLLECTOR_SUBMISSION_KINDS,
         )
 
     def receipt(self, handover_id: str) -> dict[str, Any] | None:

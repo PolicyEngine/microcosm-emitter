@@ -720,7 +720,7 @@ def test_a_publication_made_current_that_lands_before_its_answer_is_submitted(
     submitting_module, monkeypatch
 ):
     """Its collector row is queued first, so its releases.json is kept for it."""
-    from microcosm_emitter_interface.publication import RELEASE_CHANGE
+    from microcosm_emitter.huggingface.service.delivery import RELEASE_CHANGE_KINDS
 
     controls = submitting_module
     queue = controls.module.queue
@@ -728,7 +728,7 @@ def test_a_publication_made_current_that_lands_before_its_answer_is_submitted(
 
     def queue_then_land(**fields):
         receipt = queue_job(**fields)
-        if fields["kind"] == RELEASE_CHANGE:
+        if fields["kind"] in RELEASE_CHANGE_KINDS:
             controls.module.delivery.run_cycle()
         return receipt
 

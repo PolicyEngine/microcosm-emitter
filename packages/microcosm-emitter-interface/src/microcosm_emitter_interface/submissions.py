@@ -165,8 +165,10 @@ class CollectorSubmissionReceipt(TypedDict):
     (``NO_CURRENT_BUILD``) or landed without its ``releases.json`` being
     kept, as by an emitter release that keeps none or while submissions
     were off (``RELEASES_RECORD_MISSING``), a publication that asked to
-    make its build current named no file the collector takes and a newer
-    change to ``current`` overtook it (``NOT_MADE_CURRENT``), or
+    make its build current named no file the collector takes and the
+    commit that added its build's folder did not make that build current,
+    because a newer change to ``current`` overtook it or the build was first
+    published without making it current (``NOT_MADE_CURRENT``), or
     collector submissions are switched on but the emitter refused its
     collector settings, such as an untrusted collector origin or unusable
     given-token variables (``COLLECTOR_SETTINGS_REFUSED``, with no attempt).
