@@ -309,8 +309,9 @@ class HandoverJobs:
         hand-over in the same transaction, as the copies made at hand-over
         are, for its other destinations: the release writer keeps the
         ``releases.json`` that a described promotion, withdrawal, or
-        publication with ``make_current`` wrote or found, for its collector
-        row. Like the copies, they are removed once every
+        publication with ``make_current`` wrote or found, and beside it
+        ``collector/previous_current.json``, naming the build current before
+        the change, for its collector row. Like the copies, they are removed once every
         destination has settled, at once when none is still pending. A job
         that settles is stored under ``settled_kind`` when given, the kind
         earlier emitter releases read its kind of job under. Returns

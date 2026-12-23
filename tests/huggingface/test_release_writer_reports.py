@@ -333,6 +333,42 @@ def test_a_promotion_found_current_after_a_later_change_reads_before_its_own_com
     assert withdrawal_again.previous_current == SECOND_BUILD
 
 
+def test_a_withdrawal_found_made_reads_before_the_commit_that_withdrew_it(
+    hub, tmp_path
+):
+    """Each later commit still shows the build withdrawn, and is passed over.
+
+    The current build changes after the withdrawal, so a walk that stopped
+    at the newest commit would read a later current build.
+    """
+    fourth_build = "uk-frs-calibration-attempt-20261109T120000Z-2f4e6a80"
+    publish_two_builds(hub, tmp_path)
+    for build in (THIRD_BUILD, fourth_build):
+        assert apply(hub, publish_request(tmp_path, build)).committed
+    withdrawn = apply(hub, withdrawal(SECOND_BUILD))
+    first_promotion = apply(hub, promotion(THIRD_BUILD))
+    second_promotion = apply(hub, promotion(fourth_build))
+    assert [
+        withdrawn.committed,
+        first_promotion.committed,
+        second_promotion.committed,
+    ] == [True] * 3
+
+    again = apply(hub, withdrawal(SECOND_BUILD, collector=described(SECOND_BUILD)))
+
+    assert (again.status, again.commit, again.current) == (
+        "published",
+        second_promotion.commit,
+        fourth_build,
+    )
+    assert again.previous_current == FIRST_BUILD
+    assert commits_listed(hub) == [
+        second_promotion.commit,
+        first_promotion.commit,
+        withdrawn.commit,
+    ]
+
+
 def test_a_retried_publication_reads_current_at_its_folder_commits_parent(
     hub, tmp_path
 ):

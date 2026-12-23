@@ -173,11 +173,16 @@ class PublishRelease:
     change to ``current`` requested after this one landed first. A retry that
     finds the build already published sends the ``releases.json`` of the
     commit that added its folder, if that one names the build as current,
-    whatever build is current now.
+    whatever build is current now. The submission's ``provenance.promotion``
+    names the change ``publish``, the build current before that commit, the
+    report's SHA-256 and ``forced_reason``; a retry reads the build current
+    at the parent of that commit from the repository's history, and stays
+    pending while the Hub cannot be read.
 
     The files may include the build's verification report: at most one file
     with the role ``verification_report``, named ``verification_report.json``,
-    a name no file of another role has.
+    a name no file of another role has. With ``collector``, it is submitted
+    with the calibration diagnostics and, like them, copied at hand-over.
     ``forced_reason`` (with ``make_current`` only) is recorded, with the
     report's path and SHA-256, in the description of the release commit.
     """
@@ -300,7 +305,12 @@ class PromoteBuild:
     landed while the emitter answering it had submissions off is not
     submitted when handed over again with submissions on
     (``RELEASES_RECORD_MISSING``); request it again with a new
-    ``request_id``.
+    ``request_id``. The submission's ``provenance.promotion`` names the
+    change ``promote``, the build current before the commit that made this
+    build current, ``verification_report_sha256`` and ``forced_reason``.
+    When the build is already current, the emitter finds that commit in the
+    repository's history, and the promotion stays pending while the Hub
+    cannot be read.
 
     ``verification_report_sha256`` names the build's verification report,
     ``releases/<release>/<build>/verification_report.json``, by its SHA-256.
@@ -314,7 +324,8 @@ class PromoteBuild:
     path and SHA-256, and the reason, into the description of the
     promotion's commit, whose title stays as without them; when the build is
     already current, nothing is written. A release repository may be
-    public, and so is the reason in it.
+    public, and so is the reason in it. With ``collector``, both also go to
+    the collector.
     """
 
     repository: str
@@ -393,7 +404,10 @@ class WithdrawBuild:
     current build, nothing is sent. Withdrawing a withdrawn build again
     writes nothing, and names the commit that last changed ``releases.json``,
     waiting for the Hub to report it as a promotion of the current build
-    does.
+    does. The submission's ``provenance.promotion`` names the change
+    ``withdraw``, the withdrawn build and the build current before the commit
+    that withdrew it, found in the repository's history when the build was
+    already withdrawn.
     """
 
     repository: str
