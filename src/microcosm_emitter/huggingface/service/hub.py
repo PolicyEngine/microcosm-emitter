@@ -320,9 +320,12 @@ class DatasetRepository:
         owner is the account itself, the account must hold the role ``write``
         or ``admin`` in the organisation that owns it, as ``whoami`` reports
         it (``orgs[].roleInOrg``); a token alone does not show what the
-        account may do there. Another role, or no membership, is ``False``;
-        an answer without an ``orgs`` list, or a membership without a role,
-        is ``None``, because the Hub has not said. ``whoami`` is read once.
+        account may do there. Another role, or no membership, is ``False``.
+        The Hub leaves the role out for a fine-grained token scoped only to
+        repositories, so a membership without a role keeps a fine-grained
+        token's own result, and is ``None`` for any other token. An answer
+        without an ``orgs`` list is ``None``, because the Hub has not said.
+        ``whoami`` is read once.
         """
         info = self.api.whoami()
         token = self._access_token(info)
@@ -336,12 +339,14 @@ class DatasetRepository:
                 return False
         elif role != "write":
             return None
-        return self._account_can_write(info)
+        return self._account_can_write(info, fine_grained=role == "fineGrained")
 
-    def _account_can_write(self, info: object) -> bool | None:
+    def _account_can_write(self, info: object, *, fine_grained: bool) -> bool | None:
         """Whether the account may write the repository's owner's repositories.
 
         Its own are always writable; an organisation's need a writing role.
+        A membership without a role is writable for a fine-grained token,
+        whose scope has already been checked, and unknown for another token.
         """
         if not isinstance(info, Mapping):
             return None
@@ -363,7 +368,7 @@ class DatasetRepository:
                 continue
             role_in_organisation = organisation.get("roleInOrg")
             if not isinstance(role_in_organisation, str) or not role_in_organisation:
-                return None
+                return True if fine_grained else None
             return role_in_organisation in WRITING_ORGANISATION_ROLES
         return False
 
