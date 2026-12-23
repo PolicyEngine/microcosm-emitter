@@ -12,7 +12,7 @@ import hashlib
 import json
 
 import pytest
-from fake_hugging_face import PRIVATE_REPOSITORY
+from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 
 from microcosm_emitter.huggingface.service.hub import DatasetRepository
 from microcosm_emitter.huggingface.service.releases import apply_release_change
@@ -20,12 +20,15 @@ from microcosm_emitter_interface.publication import (
     PromoteBuild,
     PublishRelease,
     ReleaseFile,
+    WithdrawBuild,
 )
 from microcosm_emitter_interface.releases import ReleasesRecord
+from microcosm_emitter_interface.submissions import CollectorProvenance
 
 NATIONAL = "microcosm-uk-2024-25-national"
 FIRST_BUILD = "uk-frs-calibration-attempt-20261014T214443Z-d12ff9b3"
 SECOND_BUILD = "uk-frs-calibration-attempt-20261019T083323Z-6cba5d71"
+THIRD_BUILD = "uk-frs-calibration-attempt-20261102T101500Z-91ab33c0"
 REPORT = b'{"kind": "verification_report", "verdict": "passed"}'
 REPORT_SHA256 = hashlib.sha256(REPORT).hexdigest()
 REASON = "Promotion checks overridden: the comparison build was withdrawn."
@@ -73,6 +76,19 @@ def publish_request(tmp_path, build, *, report=REPORT, **options):
 def promotion(build, **options):
     return PromoteBuild(
         repository=PRIVATE_REPOSITORY, release=NATIONAL, build=build, **options
+    )
+
+
+def withdrawal(build, **options):
+    return WithdrawBuild(
+        repository=PRIVATE_REPOSITORY, release=NATIONAL, build=build, **options
+    )
+
+
+def described(build):
+    """Return collector provenance naming ``build``, as a described change sends."""
+    return CollectorProvenance(
+        country_code="UK", build_id=build, licensed_data=True, release=NATIONAL
     )
 
 
@@ -239,3 +255,136 @@ def test_a_hub_failure_reading_the_named_report_leaves_the_promotion_pending(
         True,
     )
     assert current_of(hub) == FIRST_BUILD
+
+
+def commits_listed(hub):
+    """Return the revision of each ``list_repo_commits`` call, in order."""
+    return [
+        arguments["revision"]
+        for method, arguments in hub.calls
+        if method == "list_repo_commits"
+    ]
+
+
+def test_a_committed_change_reports_the_current_build_before_it(hub, tmp_path):
+    """It is the record the writer read at the new commit's parent: no Hub read."""
+    first = apply(hub, publish_request(tmp_path, FIRST_BUILD, make_current=True))
+    second = apply(hub, publish_request(tmp_path, SECOND_BUILD))
+    promoted = apply(hub, promotion(SECOND_BUILD, collector=described(SECOND_BUILD)))
+    withdrawn = apply(hub, withdrawal(FIRST_BUILD, collector=described(FIRST_BUILD)))
+
+    outcomes = [first, second, promoted, withdrawn]
+    assert [outcome.committed for outcome in outcomes] == [True, True, True, True]
+    assert [outcome.previous_current for outcome in outcomes] == [
+        None,
+        FIRST_BUILD,
+        FIRST_BUILD,
+        SECOND_BUILD,
+    ]
+    assert commits_listed(hub) == []
+
+
+def test_a_promotion_found_current_reads_current_at_its_record_commits_parent(
+    hub, tmp_path
+):
+    publish_two_builds(hub, tmp_path)
+    landed = apply(hub, promotion(SECOND_BUILD, collector=described(SECOND_BUILD)))
+    hub.write_directly(PRIVATE_REPOSITORY, {"notes/later.json": b"{}"})
+
+    again = apply(hub, promotion(SECOND_BUILD, collector=described(SECOND_BUILD)))
+
+    assert (again.status, again.committed, again.commit, again.current) == (
+        "published",
+        False,
+        landed.commit,
+        SECOND_BUILD,
+    )
+    assert again.previous_current == FIRST_BUILD
+    assert commits_listed(hub) == [landed.commit]
+
+
+def test_a_promotion_found_current_after_a_later_change_reads_before_its_own_commit(
+    hub, tmp_path
+):
+    """A later change of releases.json is passed over to the commit that made it.
+
+    The same holds for a withdrawal found already made: the build current
+    before it is read at the parent of the commit that withdrew it.
+    """
+    publish_two_builds(hub, tmp_path)
+    promoted = apply(hub, promotion(SECOND_BUILD))
+    withdrawn = apply(hub, withdrawal(FIRST_BUILD))
+    later = apply(hub, publish_request(tmp_path, THIRD_BUILD))
+    assert [promoted.committed, withdrawn.committed, later.committed] == [True] * 3
+
+    promotion_again = apply(
+        hub, promotion(SECOND_BUILD, collector=described(SECOND_BUILD))
+    )
+    withdrawal_again = apply(
+        hub, withdrawal(FIRST_BUILD, collector=described(FIRST_BUILD))
+    )
+
+    # The receipt still names the last commit to change releases.json.
+    assert (promotion_again.commit, withdrawal_again.commit) == (
+        later.commit,
+        later.commit,
+    )
+    assert promotion_again.previous_current == FIRST_BUILD
+    assert withdrawal_again.previous_current == SECOND_BUILD
+
+
+def test_a_retried_publication_reads_current_at_its_folder_commits_parent(
+    hub, tmp_path
+):
+    """Its commit landed but its result was lost; the parent had a current build."""
+    assert apply(
+        hub, publish_request(tmp_path, FIRST_BUILD, make_current=True)
+    ).committed
+    publication = publish_request(
+        tmp_path, SECOND_BUILD, make_current=True, collector=described(SECOND_BUILD)
+    )
+    hub.fail_after_next_commit(FakeHubHTTPError(503))
+    lost = apply(hub, publication)
+    folder_commit = hub.commits(PRIVATE_REPOSITORY)[-1].oid
+    hub.write_directly(PRIVATE_REPOSITORY, {"notes/later.json": b"{}"})
+
+    retried = apply(hub, publication)
+
+    assert (lost.status, lost.error_code) == ("pending", "UPLOAD_FAILED")
+    assert (retried.status, retried.committed, retried.commit) == (
+        "published",
+        False,
+        folder_commit,
+    )
+    assert retried.previous_current == FIRST_BUILD
+    assert commits_listed(hub) == [folder_commit]
+
+
+@pytest.mark.parametrize("change", ["promotion", "publication"])
+def test_a_hub_failure_reading_the_parent_leaves_the_change_pending(
+    hub, tmp_path, change
+):
+    """A promotion found current, or a retried publication, is tried again later."""
+    if change == "promotion":
+        publish_two_builds(hub, tmp_path)
+        request = promotion(SECOND_BUILD, collector=described(SECOND_BUILD))
+        assert apply(hub, request).committed
+    else:
+        assert apply(
+            hub, publish_request(tmp_path, FIRST_BUILD, make_current=True)
+        ).committed
+        request = publish_request(
+            tmp_path, SECOND_BUILD, make_current=True, collector=described(SECOND_BUILD)
+        )
+        hub.fail_after_next_commit(FakeHubHTTPError(503))
+        assert apply(hub, request).status == "pending"
+    hub.fail_next("list_repo_commits", FakeHubHTTPError(503))
+
+    outcome = apply(hub, request)
+
+    assert (outcome.status, outcome.error_code, outcome.retry) == (
+        "pending",
+        "REPOSITORY_UNAVAILABLE",
+        True,
+    )
+    assert apply(hub, request).previous_current == FIRST_BUILD

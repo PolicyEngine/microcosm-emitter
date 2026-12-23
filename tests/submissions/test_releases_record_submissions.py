@@ -23,6 +23,7 @@ from microcosm_emitter_interface.publication import (
     ReleaseFile,
     WithdrawBuild,
 )
+from microcosm_emitter_interface.releases import ReleasesRecord, make_current
 from microcosm_emitter_interface.submissions import CollectorProvenance
 
 RELEASE = "microcosm-uk-2024-25-national"
@@ -160,23 +161,47 @@ def record_at(controls, commit):
     return controls.hub.files(PRIVATE_REPOSITORY, revision=commit)["releases.json"]
 
 
-def releases_record_body(*, build, commit, record):
-    """Return the ``POST /v1/submissions`` body naming ``build`` and ``commit``."""
+def expected_promotion(
+    change,
+    previous_current,
+    *,
+    withdrawn_build=None,
+    verification_report_sha256=None,
+    forced_reason=None,
+):
+    """Return the ``provenance.promotion`` a change's submission carries."""
+    return {
+        "change": change,
+        "previous_current": previous_current,
+        "withdrawn_build": withdrawn_build,
+        "verification_report_sha256": verification_report_sha256,
+        "forced_reason": forced_reason,
+    }
+
+
+def releases_record_body(*, build, commit, record, promotion):
+    """Return the ``POST /v1/submissions`` body naming ``build`` and ``commit``.
+
+    ``promotion`` is the body's ``provenance.promotion``; ``None`` leaves it out.
+    """
+    provenance = {
+        "run_id": build,
+        "build_id": build,
+        "country_code": "UK",
+        "release": RELEASE,
+        "huggingface": {
+            "repo": PRIVATE_REPOSITORY,
+            "commit": commit,
+            "folder": f"releases/{RELEASE}/{build}",
+        },
+    }
+    if promotion is not None:
+        provenance["promotion"] = promotion
     return {
         "contract_version": 1,
         "kind": "releases-record",
         "licensed_data": True,
-        "provenance": {
-            "run_id": build,
-            "build_id": build,
-            "country_code": "UK",
-            "release": RELEASE,
-            "huggingface": {
-                "repo": PRIVATE_REPOSITORY,
-                "commit": commit,
-                "folder": f"releases/{RELEASE}/{build}",
-            },
-        },
+        "provenance": provenance,
         "files": [
             {
                 "name": "releases.json",
@@ -208,7 +233,12 @@ def test_a_described_promotion_submits_the_releases_json_it_committed(
     record = record_at(controls, promotion_commit)
     assert json.loads(record)["releases"][RELEASE]["current"] == LATER_BUILD
     assert controls.collector.created == [
-        releases_record_body(build=LATER_BUILD, commit=promotion_commit, record=record)
+        releases_record_body(
+            build=LATER_BUILD,
+            commit=promotion_commit,
+            record=record,
+            promotion=expected_promotion("promote", CURRENT_BUILD),
+        )
     ]
     assert list(controls.collector.objects.values()) == [record]
     receipt = collector_receipt(controls, message)
@@ -254,7 +284,17 @@ def test_a_forced_promotion_naming_its_report_submits_the_releases_json(
     )
     record = record_at(controls, promotion.oid)
     assert controls.collector.created == [
-        releases_record_body(build=LATER_BUILD, commit=promotion.oid, record=record)
+        releases_record_body(
+            build=LATER_BUILD,
+            commit=promotion.oid,
+            record=record,
+            promotion=expected_promotion(
+                "promote",
+                CURRENT_BUILD,
+                verification_report_sha256=report_sha256,
+                forced_reason=reason,
+            ),
+        )
     ]
     assert collector_receipt(controls, message)["status"] == "awaiting_final_status"
 
@@ -282,7 +322,12 @@ def test_a_described_withdrawal_submits_the_releases_json_naming_the_current_bui
     assert builds[LATER_BUILD]["withdrawn"] is True
     assert controls.collector.created == [
         releases_record_body(
-            build=CURRENT_BUILD, commit=withdrawal_commit, record=record
+            build=CURRENT_BUILD,
+            commit=withdrawal_commit,
+            record=record,
+            promotion=expected_promotion(
+                "withdraw", CURRENT_BUILD, withdrawn_build=LATER_BUILD
+            ),
         )
     ]
     assert list(controls.collector.objects.values()) == [record]
@@ -343,9 +388,22 @@ def test_promoting_the_current_build_again_names_the_commit_that_wrote_releases_
     )
     record = record_at(controls, head)
     assert record == record_at(controls, published["commit"])
+    # The build current before is read at the parent of the commit that made
+    # the build current: the first commit, which has no releases.json.
+    assert (
+        "list_repo_commits",
+        {
+            "repo_id": PRIVATE_REPOSITORY,
+            "repo_type": "dataset",
+            "revision": published["commit"],
+        },
+    ) in controls.hub.calls
     assert controls.collector.created == [
         releases_record_body(
-            build=CURRENT_BUILD, commit=published["commit"], record=record
+            build=CURRENT_BUILD,
+            commit=published["commit"],
+            record=record,
+            promotion=expected_promotion("promote", None),
         )
     ]
     assert list(controls.collector.objects.values()) == [record]
@@ -436,6 +494,9 @@ def test_withdrawing_a_withdrawn_build_again_names_the_commit_that_withdrew_it(
             build=CURRENT_BUILD,
             commit=withdrawal_commit,
             record=record_at(controls, withdrawal_commit),
+            promotion=expected_promotion(
+                "withdraw", CURRENT_BUILD, withdrawn_build=LATER_BUILD
+            ),
         )
     ]
 
@@ -465,6 +526,7 @@ def test_a_promotion_whose_commit_landed_but_whose_result_was_lost_names_it(
             build=LATER_BUILD,
             commit=promotion_commit,
             record=record_at(controls, promotion_commit),
+            promotion=expected_promotion("promote", CURRENT_BUILD),
         )
     ]
 
@@ -599,7 +661,11 @@ def test_the_kept_releases_json_is_removed_once_both_rows_have_settled(
     controls.clock.advance(FIRST_STATUS_CHECK_SECONDS)
     controls.module.collector_delivery.run_cycle()
 
-    assert kept == {"releases.json": record_at(controls, promotion_commit)}
+    assert set(kept) == {"releases.json", "collector/previous_current.json"}
+    assert kept["releases.json"] == record_at(controls, promotion_commit)
+    assert json.loads(kept["collector/previous_current.json"]) == {
+        "previous_current": CURRENT_BUILD
+    }
     assert collector_receipt(controls, message)["status"] == "succeeded"
     assert queue.copied_files(handover_id_of(message)) == {}
 
@@ -632,6 +698,7 @@ def test_a_promotion_that_lands_before_its_hand_over_is_answered_is_still_submit
             build=LATER_BUILD,
             commit=promotion_commit,
             record=record_at(controls, promotion_commit),
+            promotion=expected_promotion("promote", CURRENT_BUILD),
         )
     ]
 
@@ -664,6 +731,7 @@ def test_a_change_that_lands_after_its_collector_row_is_claimed_is_submitted(
             build=LATER_BUILD,
             commit=landed["commit"],
             record=record_at(controls, landed["commit"]),
+            promotion=expected_promotion("promote", CURRENT_BUILD),
         )
     ]
     assert collector_receipt(controls, message)["status"] == "awaiting_final_status"
@@ -729,6 +797,50 @@ def test_a_change_that_landed_without_keeping_its_releases_json_is_skipped(
         [],
     )
     assert controls.collector.created == []
+
+
+def test_a_change_landed_by_an_earlier_release_is_submitted_without_promotion_details(
+    submitting_module,
+):
+    """An earlier release keeps the releases.json it wrote, but no previous build."""
+    controls = submitting_module
+    publish_two_builds(controls)
+    message = record_change("promote_build", LATER_BUILD)
+    hand_over(controls, message)
+    queue = controls.module.queue
+    job = queue.claim_job(PRIVATE_REPOSITORY, now=controls.clock(), lease_seconds=120)
+    assert job is not None
+    record = make_current(
+        ReleasesRecord.parse(controls.hub.files(PRIVATE_REPOSITORY)["releases.json"]),
+        release=RELEASE,
+        build=LATER_BUILD,
+    ).serialize()
+    promotion_commit = controls.hub.write_directly(
+        PRIVATE_REPOSITORY, {"releases.json": record}
+    )
+    queue.finish_job(
+        job,
+        receipt={
+            **release_receipt(controls, message),
+            "status": "published",
+            "commit": promotion_commit,
+            "current": LATER_BUILD,
+            "attempts": 1,
+        },
+        retry=False,
+        now=controls.clock(),
+        committed=True,
+        files={"releases.json": record},
+    )
+
+    controls.module.collector_delivery.run_cycle()
+
+    assert controls.collector.created == [
+        releases_record_body(
+            build=LATER_BUILD, commit=promotion_commit, record=record, promotion=None
+        )
+    ]
+    assert collector_receipt(controls, message)["status"] == "awaiting_final_status"
 
 
 def test_refused_collector_settings_give_a_described_promotion_a_skipped_receipt(

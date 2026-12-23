@@ -499,7 +499,11 @@ def test_malformed_bundle_hand_overs_are_refused_and_not_queued(
     ("whoami", "fail_head", "expected"),
     [
         (
-            {"auth": {"accessToken": {"role": "write"}}},
+            {
+                "name": "fixture-member",
+                "auth": {"accessToken": {"role": "write"}},
+                "orgs": [{"name": "policyengine", "roleInOrg": "write"}],
+            },
             False,
             {"credential": "present", "reachable": True, "can_write": True},
         ),

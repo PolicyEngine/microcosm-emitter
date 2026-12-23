@@ -19,6 +19,30 @@ from microcosm_emitter.huggingface.service.hub import (
 )
 
 REPOSITORY = "policyengine/fake-staging"
+#: A classic write token, and a fine-grained one scoped to the organisation.
+WRITE_TOKENS = {
+    "classic": {"role": "write"},
+    "fine-grained": {
+        "role": "fineGrained",
+        "fineGrained": {
+            "scoped": [
+                {
+                    "entity": {"name": "policyengine", "type": "org"},
+                    "permissions": ["repo.write"],
+                }
+            ]
+        },
+    },
+}
+
+
+def member_answer(access_token, role_in_organisation, *, account="fixture-member"):
+    """Return the ``whoami`` answer of an account with that organisation role."""
+    return {
+        "name": account,
+        "auth": {"accessToken": access_token},
+        "orgs": [{"name": "policyengine", "roleInOrg": role_in_organisation}],
+    }
 
 
 @pytest.fixture
@@ -195,7 +219,10 @@ def test_last_commit_summary_describes_the_last_change_to_a_path_at_a_revision(h
 def test_write_scope_is_read_from_the_hub_description_of_the_token(
     access_token, can_write
 ):
-    api = FakeHuggingFaceApi(whoami={"auth": {"accessToken": access_token}})
+    """The account has the write role in the organisation that owns the repository."""
+    api = FakeHuggingFaceApi(
+        whoami=member_answer(access_token, "write"),
+    )
     repository = DatasetRepository(REPOSITORY, api)
     assert repository.credential_can_write() is can_write
     assert repository.credential_role() == access_token["role"]
@@ -204,6 +231,83 @@ def test_write_scope_is_read_from_the_hub_description_of_the_token(
 def test_write_scope_is_unknown_when_the_hub_does_not_describe_the_token():
     api = FakeHuggingFaceApi(whoami={"name": "fixture"})
     assert DatasetRepository(REPOSITORY, api).credential_can_write() is None
+
+
+@pytest.mark.parametrize(
+    ("role_in_organisation", "can_write"),
+    [("read", False), ("contributor", False), ("write", True), ("admin", True)],
+    ids=["read", "contributor", "write", "admin"],
+)
+def test_a_write_token_needs_a_write_role_in_the_owning_organisation(
+    role_in_organisation, can_write
+):
+    for token_kind, access_token in WRITE_TOKENS.items():
+        api = FakeHuggingFaceApi(
+            whoami=member_answer(access_token, role_in_organisation)
+        )
+        repository = DatasetRepository(REPOSITORY, api)
+
+        assert repository.credential_can_write() is can_write, token_kind
+        assert [method for method, _ in api.calls] == ["whoami"]
+
+
+def test_a_token_of_an_account_outside_the_organisation_cannot_write():
+    for access_token in WRITE_TOKENS.values():
+        answer = {
+            "name": "fixture-outsider",
+            "auth": {"accessToken": access_token},
+            "orgs": [{"name": "another-organisation", "roleInOrg": "admin"}],
+        }
+        api = FakeHuggingFaceApi(whoami=answer)
+
+        assert DatasetRepository(REPOSITORY, api).credential_can_write() is False
+
+
+def test_the_accounts_own_repository_needs_no_organisation_role():
+    """The owner is compared with the account's name without regard to case."""
+    api = FakeHuggingFaceApi(
+        whoami={"name": "Fixture-Member", "auth": {"accessToken": {"role": "write"}}}
+    )
+    repository = DatasetRepository("fixture-member/own-staging", api)
+
+    assert repository.credential_can_write() is True
+
+
+def test_an_answer_without_organisations_leaves_the_scope_unknown():
+    """So does an organisation entry that gives no role: the Hub has not said."""
+    without_organisations = FakeHuggingFaceApi(
+        whoami={"name": "fixture-member", "auth": {"accessToken": {"role": "write"}}}
+    )
+    without_role = FakeHuggingFaceApi(
+        whoami={
+            "name": "fixture-member",
+            "auth": {"accessToken": {"role": "write"}},
+            "orgs": [{"name": "policyengine"}],
+        }
+    )
+
+    for api in (without_organisations, without_role):
+        assert DatasetRepository(REPOSITORY, api).credential_can_write() is None
+
+
+def test_parent_revision_names_the_commit_before_it_or_none_for_the_first(hub):
+    repository = DatasetRepository(REPOSITORY, hub)
+    first = repository.head_revision()
+    second = hub.write_directly(REPOSITORY, {"a.json": b"1"})
+    third = hub.write_directly(REPOSITORY, {"b.json": b"2"})
+
+    assert repository.parent_revision(third) == second
+    assert repository.parent_revision(second) == first
+    assert repository.parent_revision(first) is None
+    assert (
+        "list_repo_commits",
+        {"repo_id": REPOSITORY, "repo_type": "dataset", "revision": third},
+    ) in hub.calls
+    # The history listed must start at the commit asked about.
+    with pytest.raises(ValueError, match="main"):
+        repository.parent_revision("main")
+    with pytest.raises(RevisionNotFoundError):
+        repository.parent_revision("0" * 40)
 
 
 @pytest.mark.parametrize(

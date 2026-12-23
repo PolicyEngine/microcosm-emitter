@@ -36,6 +36,7 @@ FIRST_STATUS_CHECK_SECONDS = 10
 BUILD_MANIFEST = b'{"outputs": {}}'
 PARENT_BUILD_MANIFEST = b'{"build": "us-parent"}'
 REFORM_VALIDATION = b'{"reforms": []}'
+REPORT = b'{"kind": "microcosm_verification_report", "verdict": "passed"}'
 #: Two optional calibration-diagnostics files a build may also hand over.
 PARENT_AND_REFORM_FILES = {
     "parent_build_manifest.json": ("parent_build_manifest", PARENT_BUILD_MANIFEST),
@@ -322,6 +323,35 @@ def test_a_publication_submits_its_parent_build_manifest_and_reform_validation(
     )
 
 
+def test_a_publication_submits_its_verification_report_with_its_diagnostics(
+    submitting_module,
+):
+    """It is copied at hand-over, as the build's other submitted files are."""
+    controls = submitting_module
+    message = publication(
+        controls,
+        extra_files={"verification_report.json": ("verification_report", REPORT)},
+    )
+    hand_over(controls, message)
+    controls.module.delivery.run_cycle()
+    assert release_receipt(controls, message)["status"] == "published"
+
+    # Once the release has landed, the build may rewrite its report.
+    build_file(controls, "verification_report.json").write_bytes(b"{}")
+    controls.module.collector_delivery.run_cycle()
+
+    [created] = controls.collector.created
+    assert created["kind"] == "calibration-diagnostics"
+    assert {
+        "name": "verification_report.json",
+        "role": "verification_report",
+        "size": len(REPORT),
+        "sha256": hashlib.sha256(REPORT).hexdigest(),
+    } in created["files"]
+    assert REPORT in controls.collector.objects.values()
+    assert collector_receipt(controls, message)["status"] == "awaiting_final_status"
+
+
 def test_an_already_published_build_names_the_commit_that_added_its_folder(
     submitting_module,
 ):
@@ -547,23 +577,42 @@ def record_at(controls, commit):
     return controls.hub.files(PRIVATE_REPOSITORY, revision=commit)["releases.json"]
 
 
-def releases_record_body(*, commit, record):
-    """Return the ``releases-record`` body naming ``BUILD`` and ``commit``."""
+def expected_promotion(
+    previous_current, *, verification_report_sha256=None, forced_reason=None
+):
+    """Return the ``provenance.promotion`` of a publication made current."""
+    return {
+        "change": "publish",
+        "previous_current": previous_current,
+        "withdrawn_build": None,
+        "verification_report_sha256": verification_report_sha256,
+        "forced_reason": forced_reason,
+    }
+
+
+def releases_record_body(*, commit, record, promotion):
+    """Return the ``releases-record`` body naming ``BUILD`` and ``commit``.
+
+    ``promotion`` is the body's ``provenance.promotion``; ``None`` leaves it out.
+    """
+    provenance = {
+        "run_id": BUILD,
+        "build_id": BUILD,
+        "country_code": "UK",
+        "release": RELEASE,
+        "huggingface": {
+            "repo": PRIVATE_REPOSITORY,
+            "commit": commit,
+            "folder": f"releases/{RELEASE}/{BUILD}",
+        },
+    }
+    if promotion is not None:
+        provenance["promotion"] = promotion
     return {
         "contract_version": 1,
         "kind": "releases-record",
         "licensed_data": True,
-        "provenance": {
-            "run_id": BUILD,
-            "build_id": BUILD,
-            "country_code": "UK",
-            "release": RELEASE,
-            "huggingface": {
-                "repo": PRIVATE_REPOSITORY,
-                "commit": commit,
-                "folder": f"releases/{RELEASE}/{BUILD}",
-            },
-        },
+        "provenance": provenance,
         "files": [
             {
                 "name": "releases.json",
@@ -637,8 +686,9 @@ def test_a_publication_made_current_submits_the_releases_json_it_committed(
     record = record_at(controls, release_commit)
     assert json.loads(record)["releases"][RELEASE]["current"] == BUILD
     assert created_kinds(controls) == ["calibration-diagnostics", "releases-record"]
+    # The repository had no current build before the publication.
     assert controls.collector.created[-1] == releases_record_body(
-        commit=release_commit, record=record
+        commit=release_commit, record=record, promotion=expected_promotion(None)
     )
     receipt = collector_receipt(controls, message)
     assert receipt["status"] == "awaiting_final_status"
@@ -646,6 +696,37 @@ def test_a_publication_made_current_submits_the_releases_json_it_committed(
         "calibration-diagnostics",
         "releases-record",
     ]
+
+
+def test_a_publication_made_current_names_the_replaced_build_report_and_reason(
+    submitting_module,
+):
+    """Its report's SHA-256 and its reason go with the build current before it."""
+    controls = submitting_module
+    another_machine_makes_its_build_current(controls)
+    reason = "Approved by the release owner after review."
+    message = publication(
+        controls,
+        make_current=True,
+        extra_files={"verification_report.json": ("verification_report", REPORT)},
+    )
+    # As PublishRelease.message() sends a given reason.
+    message["forced_reason"] = reason
+    hand_over(controls, message)
+
+    cycle(controls)
+
+    release_commit = controls.hub.commits(PRIVATE_REPOSITORY)[-1].oid
+    assert release_receipt(controls, message)["current"] == BUILD
+    assert controls.collector.created[-1] == releases_record_body(
+        commit=release_commit,
+        record=record_at(controls, release_commit),
+        promotion=expected_promotion(
+            OTHER_BUILD,
+            verification_report_sha256=hashlib.sha256(REPORT).hexdigest(),
+            forced_reason=reason,
+        ),
+    )
 
 
 def test_a_publication_not_made_current_sends_no_releases_record(submitting_module):
@@ -712,7 +793,9 @@ def test_a_publication_made_current_whose_result_was_lost_submits_its_releases_j
     )
     assert created_kinds(controls) == ["calibration-diagnostics", "releases-record"]
     assert controls.collector.created[-1] == releases_record_body(
-        commit=publication_commit, record=record_at(controls, publication_commit)
+        commit=publication_commit,
+        record=record_at(controls, publication_commit),
+        promotion=expected_promotion(None),
     )
 
 
@@ -742,7 +825,9 @@ def test_a_publication_made_current_that_lands_before_its_answer_is_submitted(
     release_commit = release_receipt(controls, message)["commit"]
     assert created_kinds(controls) == ["calibration-diagnostics", "releases-record"]
     assert controls.collector.created[-1] == releases_record_body(
-        commit=release_commit, record=record_at(controls, release_commit)
+        commit=release_commit,
+        record=record_at(controls, release_commit),
+        promotion=expected_promotion(None),
     )
 
 
