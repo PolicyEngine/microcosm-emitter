@@ -21,6 +21,19 @@ own (``COLLECTOR_SUBMISSION_MAKING_CURRENT``), and adds a ``releases-record``
 submission naming its build to its others when the ``releases.json`` that
 the Hugging Face row kept from its commit names the build as current.
 
+Each ``releases-record`` submission carries ``provenance.promotion``: what the
+change was (``promote``, ``withdraw`` or ``publish``), the withdrawn build,
+the SHA-256 of the verification report a promotion names or a publication
+adds, the forced reason, and ``previous_current``, the release's current
+build in ``releases.json`` at the parent of the commit that made the change.
+The release writer reads that build (for a change it found already made, at
+the parent of the commit that made it, or, for a retried publication, of the
+commit that added its folder), and the Hugging Face row keeps it with
+``releases.json`` (``PREVIOUS_CURRENT_FILE``). A change that an emitter
+release before this one landed keeps ``releases.json`` but not that file; it
+is still submitted, without ``provenance.promotion``, so the collector still
+hears of the change.
+
 Accepted submissions stay in the queue, ``awaiting_final_status``, and their
 status is checked with the same row's leases, attempts and retries: the
 first check ``FIRST_STATUS_CHECK_SECONDS`` after acceptance, each later wait
@@ -63,14 +76,17 @@ from microcosm_emitter.submissions.client import (
 )
 from microcosm_emitter.submissions.planning import (
     MAX_FOLDER_CHARACTERS,
+    PREVIOUS_CURRENT_FILE,
     RELEASES_RECORD_KIND,
     PlannedSubmission,
     is_publication,
     is_record_change,
+    kept_previous_current,
     makes_current,
     names_build_current,
     planned_releases_record,
     planned_submissions,
+    promotion_details,
     submission_folder,
 )
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
@@ -192,6 +208,20 @@ def submission_receipt(
 def settings_refused_receipt(handover_id: str) -> dict[str, Any]:
     """Return the ``skipped`` receipt of a hand-over the refused settings left out."""
     return submission_receipt(handover_id, "skipped", COLLECTOR_SETTINGS_REFUSED, 0, [])
+
+
+def kept_promotion(
+    request: Mapping[str, Any], kept: Mapping[str, bytes]
+) -> dict[str, str | None] | None:
+    """Return a landed change's ``provenance.promotion``, from its kept files.
+
+    ``None`` when the Hugging Face row kept no ``PREVIOUS_CURRENT_FILE``: an
+    emitter release before this one landed the change.
+    """
+    previous = kept.get(PREVIOUS_CURRENT_FILE)
+    if previous is None:
+        return None
+    return promotion_details(request, kept_previous_current(previous))
 
 
 def status_check_delay(checks_made: int) -> float:
@@ -458,10 +488,12 @@ class CollectorSubmissionDelivery:
         current, and the change that did reports itself. Without the file, a
         publication whose receipt names its build as current landed without
         the file being kept, which the entry records as
-        ``RELEASES_RECORD_MISSING``.
+        ``RELEASES_RECORD_MISSING``. The submission carries the promotion
+        details the row kept with the file (``kept_promotion``).
         """
         build = job.request["build"]
-        record = self.queue.copied_files(job.handover_id).get(RELEASES_RECORD_PATH)
+        kept = self.queue.copied_files(job.handover_id)
+        record = kept.get(RELEASES_RECORD_PATH)
         if record is not None and not names_build_current(record, job.request):
             return []
         if record is None:
@@ -481,7 +513,13 @@ class CollectorSubmissionDelivery:
                     "awaiting_final_status_since": None,
                 }
             ]
-        planned = planned_releases_record(job.request, commit, build, record)
+        planned = planned_releases_record(
+            job.request,
+            commit,
+            build,
+            record,
+            promotion=kept_promotion(job.request, kept),
+        )
         return [self._advance(planned, earlier.get(planned.kind), waits)]
 
     def _attempt_releases_record(self, job: ClaimedJob) -> AttemptResult:
@@ -492,14 +530,19 @@ class CollectorSubmissionDelivery:
             return landed
         if landed.current is None:
             return AttemptResult("skipped", NO_CURRENT_BUILD, [], retry=False)
-        # Read now, not from the claim: the Hugging Face row keeps the file in
-        # the transaction that records its result, which may have committed
-        # after this row was claimed. The file stays while this row is pending.
-        record = self.queue.copied_files(job.handover_id).get(RELEASES_RECORD_PATH)
+        # Read now, not from the claim: the Hugging Face row keeps the files
+        # in the transaction that records its result, which may have committed
+        # after this row was claimed. They stay while this row is pending.
+        kept = self.queue.copied_files(job.handover_id)
+        record = kept.get(RELEASES_RECORD_PATH)
         if record is None:
             return AttemptResult("skipped", RELEASES_RECORD_MISSING, [], retry=False)
         planned = planned_releases_record(
-            job.request, landed.commit, landed.current, record
+            job.request,
+            landed.commit,
+            landed.current,
+            record,
+            promotion=kept_promotion(job.request, kept),
         )
         waits: list[float] = []
         entry = self._advance(planned, earlier.get(planned.kind), waits)

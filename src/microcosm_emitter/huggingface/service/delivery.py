@@ -39,7 +39,9 @@ from microcosm_emitter.huggingface.service.requests import (
 )
 from microcosm_emitter.huggingface.service.run_files import commit_run_files
 from microcosm_emitter.submissions.planning import (
+    PREVIOUS_CURRENT_FILE,
     is_publication,
+    previous_current_file,
     wants_releases_record,
 )
 from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
@@ -532,8 +534,14 @@ class HuggingFaceDelivery:
                 and wants_releases_record(job.request)
             ):
                 # Its collector row submits the releases.json at the
-                # receipt's commit, which the writer had in hand.
-                kept_files = {RELEASES_RECORD_PATH: outcome.record}
+                # receipt's commit, which the writer had in hand, with the
+                # current build before the change.
+                kept_files = {
+                    RELEASES_RECORD_PATH: outcome.record,
+                    PREVIOUS_CURRENT_FILE: previous_current_file(
+                        outcome.previous_current
+                    ),
+                }
         elif job.kind == STAGED_BUNDLE_DELETION:
             outcome = self._deletion_outcome(hub, job)
             revision, message = outcome.revision, None

@@ -3,15 +3,25 @@
 A staged bundle or release publication gives one submission per kind whose
 files it names: this only selects files by the roles the hand-over names and
 maps them to the collector contract's roles; it never reads or interprets
-file contents. A promotion or withdrawal gives one ``releases-record``
-submission of the ``releases.json`` its commit wrote, naming the build that
-is current after the change. So does a publication whose commit made its
-build current, besides its other submissions.
+file contents. Its verification report, if it hands one over, goes into its
+``calibration-diagnostics`` submission. A promotion or withdrawal gives one
+``releases-record`` submission of the ``releases.json`` its commit wrote,
+naming the build that is current after the change. So does a publication
+whose commit made its build current, besides its other submissions.
+
+A ``releases-record`` submission also carries ``provenance.promotion``: what
+the change was, the release's current build before it (``previous_current``,
+which the release writer reads and the Hugging Face row keeps as
+``PREVIOUS_CURRENT_FILE``), the withdrawn build, the SHA-256 of the
+verification report the change names or adds, and its forced reason. It is
+left out only for a change that an emitter release before this one landed,
+which keeps no such file.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -29,6 +39,9 @@ from microcosm_emitter_interface.submissions import (
     ORRERY_SCHEMA_ROLE,
     ORRERY_UPSTREAM_ROLE,
 )
+from microcosm_emitter_interface.verification_reports import (
+    VERIFICATION_REPORT_ROLE,
+)
 
 SUBMISSION_CONTRACT_VERSION: Final = 1
 #: The longest ``provenance.huggingface.folder`` the collector accepts.
@@ -44,6 +57,17 @@ PUBLISH_RELEASE_COMMAND: Final = "publish_release"
 #: with collector provenance that is neither one of these nor a publication
 #: is a staged bundle.
 RECORD_CHANGE_COMMANDS: Final = frozenset({"promote_build", "withdraw_build"})
+#: The ``change`` of a ``provenance.promotion``, by the hand-over's command.
+PROMOTION_CHANGES: Final = {
+    "promote_build": "promote",
+    "withdraw_build": "withdraw",
+    PUBLISH_RELEASE_COMMAND: "publish",
+}
+#: The name under which a release change's Hugging Face row keeps, with its
+#: ``releases.json``, the release's current build before the change, for the
+#: change's collector row. It holds a ``/``, which no file name a hand-over
+#: copies may hold, so it never takes the place of a copied file.
+PREVIOUS_CURRENT_FILE: Final = "collector/previous_current.json"
 
 
 @dataclass(frozen=True)
@@ -67,6 +91,9 @@ SUBMISSION_KINDS: Final = (
             # the build's other original files.
             "parent_build_manifest": "parent_build_manifest",
             "reform_validation": "reform_validation",
+            # Optional too. The collector stores a release build's report and
+            # leaves a staged build's out.
+            VERIFICATION_REPORT_ROLE: "verification_report",
         },
         required_roles=frozenset({CALIBRATION_DIAGNOSTICS_ROLE}),
     ),
@@ -246,8 +273,69 @@ def planned_submissions(
     return planned
 
 
+def previous_current_file(previous: str | None) -> bytes:
+    """Return ``PREVIOUS_CURRENT_FILE``'s bytes: the current build before a change."""
+    return json.dumps({"previous_current": previous}).encode()
+
+
+def kept_previous_current(content: bytes) -> str | None:
+    """Read the build ``previous_current_file`` wrote; ``ValueError`` if unreadable."""
+    kept = json.loads(content)
+    previous = kept.get("previous_current", "") if isinstance(kept, dict) else ""
+    if previous is None or (isinstance(previous, str) and previous):
+        return previous
+    error_message = f"{PREVIOUS_CURRENT_FILE} names no build."
+    raise ValueError(error_message)
+
+
+def promotion_details(
+    request: Mapping[str, Any], previous_current: str | None
+) -> dict[str, str | None]:
+    """Return the ``provenance.promotion`` of a change to the release's ``current``.
+
+    ``request`` is a promotion, a withdrawal or a publication made current,
+    and ``previous_current`` the release's current build before it. A
+    withdrawal names the build it withdrew and nothing else. A promotion
+    gives the SHA-256 of the report it names, and a publication that of the
+    report it adds; each gives its forced reason. Each missing value is
+    ``None``, as the collector's ``PromotionRecord`` requires all five keys.
+    """
+    change = PROMOTION_CHANGES[request["command"]]
+    if change == "withdraw":
+        return {
+            "change": change,
+            "previous_current": previous_current,
+            "withdrawn_build": request["build"],
+            "verification_report_sha256": None,
+            "forced_reason": None,
+        }
+    if change == "publish":
+        report_sha256 = next(
+            (
+                entry["sha256"]
+                for entry in request.get("files", [])
+                if entry["role"] == VERIFICATION_REPORT_ROLE
+            ),
+            None,
+        )
+    else:
+        report_sha256 = request.get("verification_report_sha256")
+    return {
+        "change": change,
+        "previous_current": previous_current,
+        "withdrawn_build": None,
+        "verification_report_sha256": report_sha256,
+        "forced_reason": request.get("forced_reason"),
+    }
+
+
 def planned_releases_record(
-    request: Mapping[str, Any], commit: str, current: str, record: bytes
+    request: Mapping[str, Any],
+    commit: str,
+    current: str,
+    record: bytes,
+    *,
+    promotion: Mapping[str, str | None] | None,
 ) -> PlannedSubmission:
     """Plan the ``releases-record`` submission of a change to ``releases.json``.
 
@@ -259,27 +347,33 @@ def planned_releases_record(
     submission names ``current``, which for a withdrawal is not the withdrawn
     build. A release change names no telemetry run, so the build ID is the
     run ID, as for publications' other submissions. The country and
-    ``licensed_data`` are the provenance's.
+    ``licensed_data`` are the provenance's. ``promotion`` (see
+    ``promotion_details``) becomes ``provenance.promotion``; it is ``None``,
+    and left out, only for a change an earlier emitter release landed without
+    keeping ``PREVIOUS_CURRENT_FILE``.
     """
     collector = request["collector"]
     release = request["release"]
+    provenance: dict[str, Any] = {
+        "run_id": current,
+        "build_id": current,
+        "country_code": collector["country_code"],
+        "release": release,
+        "huggingface": {
+            "repo": request["repository"],
+            "commit": commit,
+            "folder": build_folder(release, current),
+        },
+    }
+    if promotion is not None:
+        provenance["promotion"] = dict(promotion)
     return PlannedSubmission(
         kind=RELEASES_RECORD_KIND,
         body={
             "contract_version": SUBMISSION_CONTRACT_VERSION,
             "kind": RELEASES_RECORD_KIND,
             "licensed_data": collector["licensed_data"],
-            "provenance": {
-                "run_id": current,
-                "build_id": current,
-                "country_code": collector["country_code"],
-                "release": release,
-                "huggingface": {
-                    "repo": request["repository"],
-                    "commit": commit,
-                    "folder": build_folder(release, current),
-                },
-            },
+            "provenance": provenance,
             "files": [
                 {
                     "name": RELEASES_RECORD_PATH,

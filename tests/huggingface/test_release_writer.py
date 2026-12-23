@@ -1173,7 +1173,7 @@ def test_an_overtaken_publication_lists_its_build_without_making_it_current(
 
 
 def test_commit_titles_keep_each_release_time_within_the_order_window(hub, tmp_path):
-    from microcosm_emitter.huggingface.service.releases import ORDER_WINDOW_SECONDS
+    from microcosm_emitter.huggingface.service.release_order import ORDER_WINDOW_SECONDS
 
     for build in (FIRST_BUILD, SECOND_BUILD):
         request, _ = publish_request(tmp_path, build)
