@@ -274,10 +274,13 @@ def test_the_accounts_own_repository_needs_no_organisation_role():
 
 
 def test_an_answer_without_organisations_leaves_the_scope_unknown():
-    """So does an organisation entry that gives no role: the Hub has not said."""
-    without_organisations = FakeHuggingFaceApi(
-        whoami={"name": "fixture-member", "auth": {"accessToken": {"role": "write"}}}
-    )
+    """So does a classic token's organisation entry that gives no role."""
+    without_organisations = [
+        FakeHuggingFaceApi(
+            whoami={"name": "fixture-member", "auth": {"accessToken": access_token}}
+        )
+        for access_token in WRITE_TOKENS.values()
+    ]
     without_role = FakeHuggingFaceApi(
         whoami={
             "name": "fixture-member",
@@ -286,8 +289,38 @@ def test_an_answer_without_organisations_leaves_the_scope_unknown():
         }
     )
 
-    for api in (without_organisations, without_role):
+    for api in [*without_organisations, without_role]:
         assert DatasetRepository(REPOSITORY, api).credential_can_write() is None
+
+
+@pytest.mark.parametrize(
+    ("permissions", "can_write"),
+    [(["repo.content.read", "repo.write"], True), (["repo.content.read"], False)],
+    ids=["write", "read"],
+)
+def test_a_repository_scoped_fine_grained_token_keeps_its_scope_result_without_a_role(
+    permissions, can_write
+):
+    """The Hub leaves the role out for a token scoped only to repositories."""
+    access_token = {
+        "role": "fineGrained",
+        "fineGrained": {
+            "scoped": [
+                {
+                    "entity": {"name": REPOSITORY, "type": "dataset"},
+                    "permissions": permissions,
+                }
+            ]
+        },
+    }
+    answer = {
+        "name": "fixture-member",
+        "auth": {"accessToken": access_token},
+        "orgs": [{"name": "policyengine", "fullname": "PolicyEngine", "type": "org"}],
+    }
+    api = FakeHuggingFaceApi(whoami=answer)
+
+    assert DatasetRepository(REPOSITORY, api).credential_can_write() is can_write
 
 
 def test_parent_revision_names_the_commit_before_it_or_none_for_the_first(hub):
