@@ -448,3 +448,25 @@ def test_the_report_path_is_in_the_build_folder():
     assert report_path(RELEASE, BUILD) == (
         f"releases/{RELEASE}/{BUILD}/verification_report.json"
     )
+
+
+@pytest.mark.parametrize(
+    "expected", ["two/parts", "", 7], ids=["path", "empty", "not-a-string"]
+)
+def test_an_expected_current_build_is_a_build_identifier_or_none(tmp_path, expected):
+    message = f"expected_current_build must match {SAFE_IDENTIFIER.pattern}."
+    with pytest.raises(ValueError, match=re.escape(message)):
+        publication(tmp_path, expected_current_build=expected)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        PromoteBuild(
+            repository=PRIVATE_REPOSITORY,
+            release=RELEASE,
+            build=BUILD,
+            expected_current_build=expected,
+        )
+    assert (
+        publication(tmp_path, expected_current_build=None).message()[
+            "expected_current_build"
+        ]
+        is None
+    )
