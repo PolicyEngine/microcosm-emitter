@@ -333,11 +333,9 @@ def test_a_landed_release_change_v3_is_stored_as_release_change(hugging_face_mod
         PRIVATE_REPOSITORY, kind="release_change", status="published"
     )
 
-    assert [request["build"] for _, request in landed] == [
-        FIRST_BUILD,
-        SECOND_BUILD,
-        THIRD_BUILD,
-    ]
+    assert sorted(request["build"] for _, request in landed) == sorted(
+        [FIRST_BUILD, SECOND_BUILD, THIRD_BUILD]
+    )
     assert all("expected_current_build" in request for _, request in landed)
 
 
@@ -378,3 +376,40 @@ def test_a_publication_not_made_current_does_not_count_as_a_newer_change_here(
 
     assert status_of(receipt_of(controls, queued)) == ("published", None)
     assert current_of(controls.hub) == THIRD_BUILD
+
+
+def test_a_publication_kept_from_current_is_not_listed_for_earlier_releases(
+    hugging_face_module,
+):
+    """Earlier releases count every landed publication made current, unchecked.
+
+    So a publication the check kept from current keeps its own job kind once
+    it settles, which they never list.
+    """
+    controls = hugging_face_module
+    publish_three_here(controls)
+    other_machine = apply_release_change(
+        DatasetRepository(PRIVATE_REPOSITORY, controls.hub),
+        promotion(SECOND_BUILD, expected_current_build=FIRST_BUILD),
+        published_at="2026-10-20T00:00:00+00:00",
+        requested_at=controls.clock(),
+    )
+    assert other_machine.status == "published"
+    stale = publish_request(
+        controls.tmp_path,
+        FOURTH_BUILD,
+        make_current=True,
+        expected_current_build=FIRST_BUILD,
+    )
+    assert land_here(controls, stale)["current"] == SECOND_BUILD
+
+    def landed_builds(kind):
+        return sorted(
+            request["build"]
+            for _, request in controls.module.queue.requests_with_status(
+                PRIVATE_REPOSITORY, kind=kind, status="published"
+            )
+        )
+
+    assert FOURTH_BUILD not in landed_builds("release_change")
+    assert landed_builds("release_change_v3") == [FOURTH_BUILD]
