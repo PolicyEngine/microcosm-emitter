@@ -41,6 +41,7 @@ from microcosm_emitter.huggingface.service.run_files import commit_run_files
 from microcosm_emitter.submissions.planning import (
     PREVIOUS_CURRENT_FILE,
     is_publication,
+    makes_current,
     previous_current_file,
     wants_releases_record,
 )
@@ -149,6 +150,29 @@ def release_change_kind(request: Mapping[str, Any]) -> str:
         or (is_publication(request) and wants_releases_record(request))
     )
     return RELEASE_CHANGE_V2 if needs_this_kind else RELEASE_CHANGE
+
+
+def settled_release_kind(
+    kind: str, request: Mapping[str, Any], result: _JobResult
+) -> str | None:
+    """Return the kind a release change is stored under once it settles, if another.
+
+    A ``release_change_v2`` or ``release_change_v3`` row is stored as
+    ``release_change``, so that earlier emitter releases on the machine list
+    it as a landed change and still order their changes to ``current`` after
+    it. A ``release_change_v3`` publication with ``make_current`` that was
+    published without making its build current keeps its kind: those
+    releases count every landed publication with ``make_current`` as a
+    change to ``current``, and one that the expected-build check kept from
+    current has a request time newer than the change that set it.
+    """
+    if kind == RELEASE_CHANGE_V3 and (
+        result.status == "published"
+        and makes_current(request)
+        and result.current != request.get("build")
+    ):
+        return None
+    return RELEASE_CHANGE if kind in {RELEASE_CHANGE_V2, RELEASE_CHANGE_V3} else None
 
 
 @dataclass(frozen=True)
@@ -518,13 +542,7 @@ class HuggingFaceDelivery:
             now=self.clock(),
             committed=result.committed,
             files=result.kept_files,
-            # Once settled it is listed as earlier releases list a landed
-            # change, so they still order their changes after it.
-            settled_kind=(
-                RELEASE_CHANGE
-                if job.kind in {RELEASE_CHANGE_V2, RELEASE_CHANGE_V3}
-                else None
-            ),
+            settled_kind=settled_release_kind(job.kind, job.request, result),
         )
 
     def _deliver_job(self, hub: DatasetRepository, held: HeldLeases) -> bool:
@@ -625,8 +643,7 @@ class HuggingFaceDelivery:
 
         Only the release changes in this machine's queue for ``repository`` that
         are ``published`` and set ``current`` (see ``sets_current``) count, and
-        a publication only when its receipt names its build as current (or
-        names no current build, as receipts before that field did not): one
+        a publication only when its receipt names its build as current: one
         that was kept from current, because a newer change landed or the
         release's current build was not the one it expected, did not change
         ``current``, so no later change must follow it.
@@ -645,7 +662,7 @@ class HuggingFaceDelivery:
             except RequestRefusedError:
                 continue
             made_current = not isinstance(change, PublishRelease) or (
-                receipt.get("current", change.build) == change.build
+                receipt.get("current") == change.build
             )
             if sets_current(change) and made_current:
                 newest_requests[change.release] = max(
