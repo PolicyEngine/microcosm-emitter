@@ -104,11 +104,13 @@ def record_change(
     ``None`` for none. ``fields`` are the change's other fields, such as a
     promotion's named report and reason.
     """
+    earlier_form = NO_EXPECTED_CURRENT_BUILD if command == "promote_build" else {}
     message = RECORD_CHANGES[command](
         repository=PRIVATE_REPOSITORY,
         release=RELEASE,
         build=build,
         request_id=request_id,
+        **earlier_form,
         **fields,
     ).message()
     if collector == "own":
