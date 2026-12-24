@@ -659,8 +659,9 @@ class EmitterClient:
         the receipt's ``current`` field, the release's current build after
         this change: with ``make_current=True``, the build became current
         exactly when ``receipt["current"] == request.build``. It does not when
-        a change to ``current`` requested after this one landed first, or when
-        the build was already published; ``message`` then says which.
+        a change to ``current`` requested after this one landed first, when
+        the release's current build was no longer ``expected_current_build``,
+        or when the build was already published; ``message`` then says which.
         """
         return self._release_change(request, wait_seconds)
 
@@ -670,7 +671,9 @@ class EmitterClient:
         """Queue making a build current; wait up to ``wait_seconds`` for it to settle.
 
         A receipt still ``pending`` after the wait means the emitter is still
-        retrying; ask again with ``release_receipt``. With
+        retrying; ask again with ``release_receipt``. A promotion whose
+        ``expected_current_build`` is no longer the release's current build
+        when it commits is ``refused`` with ``CURRENT_BUILD_CHANGED``. With
         ``request.collector``, the emitter also submits the new
         ``releases.json`` to the collector (``PromoteBuild``); ask
         ``collector_submission_receipt`` with the receipt's ``handover_id``.

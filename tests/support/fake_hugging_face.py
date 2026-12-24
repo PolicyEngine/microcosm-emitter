@@ -350,6 +350,35 @@ class FakeHuggingFaceApi:
                 )
         return entries
 
+    def list_repo_commits(
+        self,
+        repo_id: str,
+        *,
+        repo_type: str | None = None,
+        revision: str | None = None,
+        token: Any = None,
+        formatted: bool = False,
+    ) -> list[SimpleNamespace]:
+        """Return the history from ``revision`` back to the first commit, newest first.
+
+        Like ``HfApi.list_repo_commits``, which fetches every page; each entry
+        has the ``commit_id`` of a ``GitCommitInfo``.
+        """
+        self._record(
+            "list_repo_commits",
+            repo_id=repo_id,
+            repo_type=repo_type,
+            revision=revision,
+        )
+        repository = self._repository(repo_id)
+        by_oid = {commit.oid: commit for commit in repository.commits}
+        commit: FakeCommit | None = self._commit_at(repo_id, revision)
+        history = []
+        while commit is not None:
+            history.append(SimpleNamespace(commit_id=commit.oid, title=commit.message))
+            commit = None if commit.parent is None else by_oid[commit.parent]
+        return history
+
     def whoami(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         self._record("whoami")
         if self.whoami_response is None:

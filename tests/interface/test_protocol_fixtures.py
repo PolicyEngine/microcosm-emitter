@@ -66,6 +66,12 @@ RELEASED_FIXTURE_DIGESTS = {
     "protocol-v1/huggingface-publish-release-with-report.json": (
         "3bbbee5aed8dbc061d56836e8dceabf785987f607e37a5b1673ce2c0f4b9b362"
     ),
+    "protocol-v1/huggingface-publish-release-with-expected-current.json": (
+        "591fbfed53505769413c8b9c006ebd1f11edd0e896085212ca206e87f8b9d24e"
+    ),
+    "protocol-v1/huggingface-promote-build-with-expected-current.json": (
+        "d2d24e0f46690433ecfd75529f36602e2ea3fb8d6b69fd9d3bab199060254cd7"
+    ),
     "protocol-v1/huggingface-stage-dataset-bundle-with-report.json": (
         "c00abde9ee885866e52d2df260dff4d3432462a02a667e915e27060d689594ed"
     ),

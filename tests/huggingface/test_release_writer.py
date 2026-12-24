@@ -5,6 +5,7 @@ import json
 import os
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 
 from microcosm_emitter.host.contracts import ModuleContext
@@ -61,6 +62,7 @@ def publish_request(tmp_path, build, *, make_current=False, **options):
             release_role="national_default",
             make_current=make_current,
             files=files,
+            **NO_EXPECTED_CURRENT_BUILD,
         ),
         contents,
     )
@@ -203,7 +205,10 @@ def test_current_cannot_change_while_pointer_files_exist(hub, tmp_path):
     promotion = apply(
         hub,
         PromoteBuild(
-            repository=PRIVATE_REPOSITORY, release=NATIONAL, build=FIRST_BUILD
+            repository=PRIVATE_REPOSITORY,
+            release=NATIONAL,
+            build=FIRST_BUILD,
+            **NO_EXPECTED_CURRENT_BUILD,
         ),
     )
     assert (promotion.status, promotion.error_code) == (
@@ -220,7 +225,10 @@ def test_promotion_and_withdrawal_change_only_releases_json(hub, tmp_path):
     promoted = apply(
         hub,
         PromoteBuild(
-            repository=PRIVATE_REPOSITORY, release=NATIONAL, build=FIRST_BUILD
+            repository=PRIVATE_REPOSITORY,
+            release=NATIONAL,
+            build=FIRST_BUILD,
+            **NO_EXPECTED_CURRENT_BUILD,
         ),
     )
     assert promoted.status == "published"
@@ -335,7 +343,10 @@ def test_a_change_policy_can_refuse_a_promotion(tmp_path, hub):
         assert module.query(request.message())["receipt"]["status"] == "pending"
         promotion_receipt = module.query(
             PromoteBuild(
-                repository=PRIVATE_REPOSITORY, release=NATIONAL, build=FIRST_BUILD
+                repository=PRIVATE_REPOSITORY,
+                release=NATIONAL,
+                build=FIRST_BUILD,
+                **NO_EXPECTED_CURRENT_BUILD,
             ).message()
         )["receipt"]
     finally:
@@ -452,7 +463,11 @@ def current_of(controls):
 
 def promotion(build, **options):
     return PromoteBuild(
-        repository=PRIVATE_REPOSITORY, release=NATIONAL, build=build, **options
+        repository=PRIVATE_REPOSITORY,
+        release=NATIONAL,
+        build=build,
+        **options,
+        **NO_EXPECTED_CURRENT_BUILD,
     )
 
 
@@ -590,6 +605,7 @@ def test_a_deeply_nested_local_manifest_is_refused_not_retried(hub, tmp_path):
             else item
             for item in request.files
         ),
+        **NO_EXPECTED_CURRENT_BUILD,
     )
     outcome = apply(hub, nested)
     assert (outcome.status, outcome.error_code, outcome.retry) == (
@@ -1011,11 +1027,17 @@ def dense_publication(tmp_path, *, make_current=False):
         release_role="dense",
         make_current=make_current,
         files=files,
+        **NO_EXPECTED_CURRENT_BUILD,
     )
 
 
 def dense_promotion():
-    return PromoteBuild(repository=PRIVATE_REPOSITORY, release=DENSE, build=DENSE_BUILD)
+    return PromoteBuild(
+        repository=PRIVATE_REPOSITORY,
+        release=DENSE,
+        build=DENSE_BUILD,
+        **NO_EXPECTED_CURRENT_BUILD,
+    )
 
 
 def test_a_promotion_is_not_refused_for_a_newer_change_to_another_release(
@@ -1173,7 +1195,7 @@ def test_an_overtaken_publication_lists_its_build_without_making_it_current(
 
 
 def test_commit_titles_keep_each_release_time_within_the_order_window(hub, tmp_path):
-    from microcosm_emitter.huggingface.service.releases import ORDER_WINDOW_SECONDS
+    from microcosm_emitter.huggingface.service.release_order import ORDER_WINDOW_SECONDS
 
     for build in (FIRST_BUILD, SECOND_BUILD):
         request, _ = publish_request(tmp_path, build)

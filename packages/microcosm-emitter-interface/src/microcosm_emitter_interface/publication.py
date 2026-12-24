@@ -12,6 +12,12 @@ current, that commit's ``releases.json`` too. ``PromoteBuild`` and
 the emitter submits that commit's ``releases.json`` to the collector, naming
 the build that is current after the change.
 
+A publication and a promotion name ``expected_current_build``: the release's
+current build in ``releases.json`` as the caller read it before handing the
+change over, or ``None`` when the release had none. The emitter makes a
+build current only while that is still the current build (see
+``PromoteBuild``).
+
 A build may carry its verification report, ``verification_report.json`` with
 the role ``verification_report`` (``microcosm_emitter_interface.
 verification_reports``). A promotion may name that report by its SHA-256, and
@@ -142,6 +148,39 @@ def _with_collector(
     return message
 
 
+def _check_expected_current_build(expected: object, *, named: object) -> None:
+    """Raise ``ValueError`` unless a change's expected current build is valid.
+
+    A change that names one gives ``None`` or a build identifier. A change
+    rebuilt from an earlier interface release's message, which has no such
+    key (``named`` false), gives ``None``.
+    """
+    if named is True:
+        if expected is not None:
+            safe_identifier(expected, label="expected_current_build")
+    elif named is not False or expected is not None:
+        error_message = (
+            "names_expected_current_build must be a boolean, and false only "
+            "with expected_current_build None."
+        )
+        raise ValueError(error_message)
+
+
+def _with_expected_current_build(
+    message: dict[str, Any], expected: str | None, *, named: bool
+) -> dict[str, Any]:
+    """Add the ``expected_current_build`` key to ``message`` when ``named``.
+
+    Every request built with this interface release names it, so its key is
+    always present, even when ``None``; only a change rebuilt from an
+    earlier interface release's message leaves it out, which keeps that
+    message and its hand-over ID.
+    """
+    if named:
+        message["expected_current_build"] = expected
+    return message
+
+
 @dataclass(frozen=True)
 class PublishRelease:
     """Publish a new build of a release, optionally as its current build.
@@ -173,13 +212,32 @@ class PublishRelease:
     change to ``current`` requested after this one landed first. A retry that
     finds the build already published sends the ``releases.json`` of the
     commit that added its folder, if that one names the build as current,
-    whatever build is current now.
+    whatever build is current now. The submission's ``provenance.promotion``
+    names the change ``publish``, the build current before that commit, the
+    report's SHA-256 and ``forced_reason``; a retry reads the build current
+    at the parent of that commit from the repository's history, and stays
+    pending while the Hub cannot be read.
 
     The files may include the build's verification report: at most one file
     with the role ``verification_report``, named ``verification_report.json``,
-    a name no file of another role has.
+    a name no file of another role has. With ``collector``, it is submitted
+    with the calibration diagnostics and, like them, copied at hand-over.
     ``forced_reason`` (with ``make_current`` only) is recorded, with the
     report's path and SHA-256, in the description of the release commit.
+
+    ``expected_current_build`` is the release's current build in
+    ``releases.json`` as the caller read it before handing the publication
+    over, or ``None`` when the release had none; every publication gives
+    it. With ``make_current``, the release writer makes the build current
+    only when the ``releases.json`` it commits on names that build as
+    current (or none, for ``None``). Otherwise the build is still
+    published and listed, ``current`` stays as it is, and the receipt's
+    ``message`` names the build now current, as when a change to
+    ``current`` requested after this one landed first. Without
+    ``make_current`` it is not checked. ``names_expected_current_build``
+    is false only for a publication rebuilt from an earlier interface
+    release's message, which names no expected build and is ordered by
+    request time alone; callers leave it.
     """
 
     repository: str
@@ -191,6 +249,8 @@ class PublishRelease:
     request_id: str = field(default_factory=new_request_id)
     collector: CollectorProvenance | None = None
     forced_reason: str | None = None
+    expected_current_build: str | None = field(kw_only=True)
+    names_expected_current_build: bool = field(default=True, kw_only=True, repr=False)
     protocol_version: int = field(default=PROTOCOL_VERSION, repr=False)
 
     def __post_init__(self) -> None:
@@ -203,8 +263,10 @@ class PublishRelease:
         ``release_manifest``, and at most one report, named
         ``verification_report.json``, a name no other file has. A given
         ``collector`` must be a ``CollectorProvenance`` naming this release
-        and build, and a given ``forced_reason`` must pass
-        ``check_forced_reason`` and needs ``make_current``.
+        and build, a given ``forced_reason`` must pass
+        ``check_forced_reason`` and needs ``make_current``, and
+        ``expected_current_build`` must be ``None`` or a build identifier
+        (``None`` when ``names_expected_current_build`` is false).
         """
         _check_reference(self.repository, self.release, self.build, self.request_id)
         role_identifier(self.release_role, label="release_role")
@@ -242,13 +304,17 @@ class PublishRelease:
             if not self.make_current:
                 error_message = "A forced reason needs make_current."
                 raise ValueError(error_message)
+        _check_expected_current_build(
+            self.expected_current_build, named=self.names_expected_current_build
+        )
 
     def message(self) -> dict[str, Any]:
         """Return the ``publish_release`` request, with absolute local paths.
 
         The ``forced_reason`` and ``collector`` keys are present only when
         given, so a publication without them keeps its message and hand-over
-        ID.
+        ID. The ``expected_current_build`` key is always present, except in
+        a publication rebuilt from an earlier interface release's message.
         """
         message: dict[str, Any] = {
             "protocol_version": self.protocol_version,
@@ -272,6 +338,11 @@ class PublishRelease:
         }
         if self.forced_reason is not None:
             message["forced_reason"] = self.forced_reason
+        _with_expected_current_build(
+            message,
+            self.expected_current_build,
+            named=self.names_expected_current_build,
+        )
         return _with_collector(message, self.collector)
 
     def handover_id(self) -> str:
@@ -300,7 +371,12 @@ class PromoteBuild:
     landed while the emitter answering it had submissions off is not
     submitted when handed over again with submissions on
     (``RELEASES_RECORD_MISSING``); request it again with a new
-    ``request_id``.
+    ``request_id``. The submission's ``provenance.promotion`` names the
+    change ``promote``, the build current before the commit that made this
+    build current, ``verification_report_sha256`` and ``forced_reason``.
+    When the build is already current, the emitter finds that commit in the
+    repository's history, and the promotion stays pending while the Hub
+    cannot be read.
 
     ``verification_report_sha256`` names the build's verification report,
     ``releases/<release>/<build>/verification_report.json``, by its SHA-256.
@@ -314,7 +390,22 @@ class PromoteBuild:
     path and SHA-256, and the reason, into the description of the
     promotion's commit, whose title stays as without them; when the build is
     already current, nothing is written. A release repository may be
-    public, and so is the reason in it.
+    public, and so is the reason in it. With ``collector``, both also go to
+    the collector.
+
+    ``expected_current_build`` is the release's current build in
+    ``releases.json`` as the caller read it before handing the promotion
+    over, or ``None`` when the release had none; every promotion gives it.
+    The release writer makes the build current only when the
+    ``releases.json`` it commits on names that build as current (or none,
+    for ``None``), and checks this again on each attempt, after another
+    commit landed first too. Otherwise the promotion is ``refused`` with
+    ``CURRENT_BUILD_CHANGED``, and its ``message`` names the build now
+    current. A promotion of the build that is already current is not
+    checked against it, and writes nothing, as above.
+    ``names_expected_current_build`` is false only for a promotion rebuilt
+    from an earlier interface release's message, which names no expected
+    build and is ordered by request time alone; callers leave it.
     """
 
     repository: str
@@ -324,6 +415,8 @@ class PromoteBuild:
     collector: CollectorProvenance | None = None
     verification_report_sha256: str | None = None
     forced_reason: str | None = None
+    expected_current_build: str | None = field(kw_only=True)
+    names_expected_current_build: bool = field(default=True, kw_only=True, repr=False)
     protocol_version: int = field(default=PROTOCOL_VERSION, repr=False)
 
     def __post_init__(self) -> None:
@@ -332,8 +425,10 @@ class PromoteBuild:
         The identifiers must follow the shared identifier rules, a given
         ``collector`` must be a ``CollectorProvenance`` naming this release
         and build, a given ``verification_report_sha256`` must be 64 lowercase
-        hexadecimal digits, and a given ``forced_reason`` must pass
-        ``check_forced_reason``.
+        hexadecimal digits, a given ``forced_reason`` must pass
+        ``check_forced_reason``, and ``expected_current_build`` must be
+        ``None`` or a build identifier (``None`` when
+        ``names_expected_current_build`` is false).
         """
         _check_reference(self.repository, self.release, self.build, self.request_id)
         _check_collector(
@@ -352,13 +447,18 @@ class PromoteBuild:
             raise ValueError(error_message)
         if self.forced_reason is not None:
             check_forced_reason(self.forced_reason)
+        _check_expected_current_build(
+            self.expected_current_build, named=self.names_expected_current_build
+        )
 
     def message(self) -> dict[str, Any]:
         """Return the ``promote_build`` request.
 
         The ``verification_report_sha256``, ``forced_reason`` and
         ``collector`` keys are present only when given, so a promotion
-        without them keeps its message and hand-over ID.
+        without them keeps its message and hand-over ID. The
+        ``expected_current_build`` key is always present, except in a
+        promotion rebuilt from an earlier interface release's message.
         """
         message: dict[str, Any] = {
             "protocol_version": self.protocol_version,
@@ -372,6 +472,11 @@ class PromoteBuild:
             message["verification_report_sha256"] = self.verification_report_sha256
         if self.forced_reason is not None:
             message["forced_reason"] = self.forced_reason
+        _with_expected_current_build(
+            message,
+            self.expected_current_build,
+            named=self.names_expected_current_build,
+        )
         return _with_collector(message, self.collector)
 
     def handover_id(self) -> str:
@@ -393,7 +498,10 @@ class WithdrawBuild:
     current build, nothing is sent. Withdrawing a withdrawn build again
     writes nothing, and names the commit that last changed ``releases.json``,
     waiting for the Hub to report it as a promotion of the current build
-    does.
+    does. The submission's ``provenance.promotion`` names the change
+    ``withdraw``, the withdrawn build and the build current before the commit
+    that withdrew it, found in the repository's history when the build was
+    already withdrawn.
     """
 
     repository: str
@@ -456,15 +564,18 @@ class ReleaseReceipt(TypedDict):
     ``REQUEST_EXPIRED`` when the change was still pending an hour after it was
     handed over; ``NEWER_CHANGE_LANDED`` when a promotion was overtaken: a
     change to ``current`` of the same release (a promotion, or a publication
-    that makes its build current), requested after it, landed first. Request
-    such a change again, as a new request, if it is still wanted. A
+    that makes its build current), requested after it, landed first;
+    ``CURRENT_BUILD_CHANGED`` when a promotion's ``expected_current_build``
+    is no longer the release's current build when it commits, and no newer
+    change landed (``NEWER_CHANGE_LANDED`` is named when both apply).
+    Request such a change again, as a new request, if it is still wanted. A
     withdrawal never changes ``current``, so it is never refused for order.
     A publication that makes its build current is never refused for being
-    overtaken: it is ``published`` with its build listed, ``current`` left as
-    the newer change set it, and a ``message`` that says so. Another
-    machine's newer change that left ``releases.json`` unchanged is not
-    seen; only the hour's expiry bounds how late an older change to that
-    release can land after it.
+    overtaken, or for its expected current build: it is ``published`` with
+    its build listed, ``current`` left as it is, and a ``message`` that says
+    so. Another machine's newer change that left ``releases.json`` unchanged
+    is not seen; only the hour's expiry bounds how late an older change to
+    that release can land after it.
 
     ``current`` says which build is current. On a ``published`` receipt it is
     the release's current build in ``releases.json`` once this change was
@@ -473,8 +584,9 @@ class ReleaseReceipt(TypedDict):
     is ``None``. A publication with ``make_current=True`` therefore made its
     build current exactly when ``status == "published"`` and ``current ==
     build``; it can be ``published`` without that when a change to
-    ``current`` requested after it landed first, or when the build was
-    already published, and ``message`` then says which.
+    ``current`` requested after it landed first, when the release's current
+    build was no longer the one it expected, or when the build was already
+    published, and ``message`` then says which.
     """
 
     handover_id: str

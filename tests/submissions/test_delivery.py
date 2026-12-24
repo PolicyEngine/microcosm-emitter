@@ -8,6 +8,7 @@ import threading
 import time
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY, STAGING_REPOSITORY
 
 from microcosm_emitter.core.constants import (
@@ -119,6 +120,37 @@ def test_a_described_bundle_reaches_the_collector_after_its_commit(
     assert submitted["collector_status"] == "queued"
     assert submitted["receipt"] is None
     assert submitted["submission_id"] in controls.collector.submissions
+
+
+def test_a_staged_bundle_submits_its_verification_report_with_its_diagnostics(
+    submitting_module,
+):
+    """The collector stores a staged build's report nowhere; it is sent all the same."""
+    controls = submitting_module
+    report = b'{"kind": "microcosm_verification_report", "verdict": "passed"}'
+    request = bundle(
+        controls,
+        contents={
+            **CONTENTS,
+            "verification_report.json": ("verification_report", report),
+        },
+    )
+    stage(controls, request)
+
+    cycle(controls)
+
+    (created,) = controls.collector.created
+    assert created["kind"] == "calibration-diagnostics"
+    assert [(file["name"], file["role"]) for file in created["files"]] == [
+        ("build_manifest.json", "build_manifest"),
+        ("calibration_diagnostics.json", "calibration_diagnostics"),
+        ("verification_report.json", "verification_report"),
+    ]
+    assert created["files"][-1]["sha256"] == hashlib.sha256(report).hexdigest()
+    assert sorted(controls.collector.objects.values()) == sorted(
+        [b'{"outputs": {}}', b'{"schema": 8}', report]
+    )
+    assert collector_receipt(controls, request)["status"] == "awaiting_final_status"
 
 
 def test_a_bundle_naming_orrery_inputs_submits_both_kinds(submitting_module):
@@ -406,6 +438,7 @@ def test_hugging_face_commits_land_during_a_held_collector_upload(
                 bytes=manifest.stat().st_size,
             ),
         ),
+        **NO_EXPECTED_CURRENT_BUILD,
     )
     controls.module.query(publication.message())
 

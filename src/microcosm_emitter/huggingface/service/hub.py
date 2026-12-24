@@ -41,6 +41,9 @@ _MISSING_FILE_ERROR_NAMES = frozenset(
 #: or 5xx response for an uncached file). It subclasses ``EntryNotFoundError``
 #: and ``FileNotFoundError``, so a check by class alone mistakes it for absence.
 _NO_ANSWER_ERROR_NAME = "LocalEntryNotFoundError"
+#: The roles an account may hold in an organisation (``whoami``'s
+#: ``orgs[].roleInOrg``) that let it write the organisation's repositories.
+WRITING_ORGANISATION_ROLES = frozenset({"write", "admin"})
 
 
 def _field(value: object, name: str) -> object:
@@ -236,6 +239,25 @@ class DatasetRepository:
         oid = self._last_commit_field(path_in_repo, "oid", revision=None)
         return str(oid) if oid else None
 
+    def parent_revision(self, commit: str) -> str | None:
+        """Return the ID of the commit before ``commit``, or ``None`` for the first.
+
+        The Hub's commits API gives no parent, so this lists the history from
+        ``commit`` back, newest first (``list_repo_commits``, which fetches
+        every page of 50), and returns the second entry. That is the parent
+        only in a history without merge commits, as the release writer makes
+        it: each of its commits is made on a named ``parent_commit``.
+        ``ValueError`` is raised when the history does not start at
+        ``commit``, which must therefore be a full commit ID.
+        """
+        history = self.api.list_repo_commits(
+            self.repo_id, repo_type="dataset", revision=commit
+        )
+        if not history or history[0].commit_id != commit:
+            error_message = f"The Hub's history from {commit} does not start there."
+            raise ValueError(error_message)
+        return str(history[1].commit_id) if len(history) > 1 else None
+
     def last_commit_summary(
         self, path_in_repo: str, *, revision: str | None = None
     ) -> tuple[str | None, str | None, float | None]:
@@ -276,35 +298,79 @@ class DatasetRepository:
                 return cast("LastCommitInfo", commit)
         return None
 
-    def _access_token(self) -> Mapping[str, Any] | None:
-        info = self.api.whoami()
+    @staticmethod
+    def _access_token(info: object) -> Mapping[str, Any] | None:
+        """Return the description of the token in a ``whoami`` answer, if any."""
         auth = info.get("auth") if isinstance(info, Mapping) else None
         token = auth.get("accessToken") if isinstance(auth, Mapping) else None
         return token if isinstance(token, Mapping) else None
 
     def credential_role(self) -> str | None:
         """``read``, ``write`` or ``fineGrained``, as the Hub reports the token."""
-        token = self._access_token()
+        token = self._access_token(self.api.whoami())
         role = token.get("role") if token else None
         return str(role) if role else None
 
     def credential_can_write(self) -> bool | None:
         """Whether the credential may write this repository; ``None`` if unknown.
 
-        ``True`` for a classic write token or a fine-grained token whose scopes
-        grant ``repo.write`` on the repository, its owner or globally.
+        The token must allow the write: a classic write token, or a
+        fine-grained token whose scopes grant ``repo.write`` on the
+        repository, its owner or globally. Then, unless the repository's
+        owner is the account itself, the account must hold the role ``write``
+        or ``admin`` in the organisation that owns it, as ``whoami`` reports
+        it (``orgs[].roleInOrg``); a token alone does not show what the
+        account may do there. Another role, or no membership, is ``False``.
+        The Hub leaves the role out for a fine-grained token scoped only to
+        repositories, so a membership without a role keeps a fine-grained
+        token's own result, and is ``None`` for any other token. An answer
+        without an ``orgs`` list is ``None``, because the Hub has not said.
+        ``whoami`` is read once.
         """
-        token = self._access_token()
+        info = self.api.whoami()
+        token = self._access_token(info)
         if token is None:
             return None
         role = str(token.get("role") or "")
         if role == "read":
             return False
-        if role == "write":
-            return True
-        if role != "fineGrained":
+        if role == "fineGrained":
+            if not self._fine_grained_token_can_write(token):
+                return False
+        elif role != "write":
             return None
-        return self._fine_grained_token_can_write(token)
+        return self._account_can_write(info, fine_grained=role == "fineGrained")
+
+    def _account_can_write(self, info: object, *, fine_grained: bool) -> bool | None:
+        """Whether the account may write the repository's owner's repositories.
+
+        Its own are always writable; an organisation's need a writing role.
+        A membership without a role is writable for a fine-grained token,
+        whose scope has already been checked, and unknown for another token.
+        """
+        if not isinstance(info, Mapping):
+            return None
+        owner = self.repo_id.split("/", 1)[0].casefold()
+        name = info.get("name")
+        if isinstance(name, str) and name.casefold() == owner:
+            return True
+        organisations = info.get("orgs")
+        if not isinstance(organisations, list):
+            return None
+        for organisation in organisations:
+            if not isinstance(organisation, Mapping):
+                continue
+            organisation_name = organisation.get("name")
+            if not (
+                isinstance(organisation_name, str)
+                and organisation_name.casefold() == owner
+            ):
+                continue
+            role_in_organisation = organisation.get("roleInOrg")
+            if not isinstance(role_in_organisation, str) or not role_in_organisation:
+                return True if fine_grained else None
+            return role_in_organisation in WRITING_ORGANISATION_ROLES
+        return False
 
     def _fine_grained_token_can_write(self, token: Mapping[str, Any]) -> bool:
         """Whether a fine-grained token may write this repository.

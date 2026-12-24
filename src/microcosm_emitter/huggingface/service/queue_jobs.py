@@ -309,8 +309,9 @@ class HandoverJobs:
         hand-over in the same transaction, as the copies made at hand-over
         are, for its other destinations: the release writer keeps the
         ``releases.json`` that a described promotion, withdrawal, or
-        publication with ``make_current`` wrote or found, for its collector
-        row. Like the copies, they are removed once every
+        publication with ``make_current`` wrote or found, and beside it
+        ``collector/previous_current.json``, naming the build current before
+        the change, for its collector row. Like the copies, they are removed once every
         destination has settled, at once when none is still pending. A job
         that settles is stored under ``settled_kind`` when given, the kind
         earlier emitter releases read its kind of job under. Returns
@@ -374,16 +375,37 @@ class HandoverJobs:
         Each item is the time the job was handed over, by this machine's clock,
         and its request.
         """
+        return [
+            (created_at, request)
+            for created_at, request, _ in self.jobs_with_status(
+                target, kind=kind, status=status, destination=destination
+            )
+        ]
+
+    def jobs_with_status(
+        self,
+        target: str,
+        *,
+        kind: str,
+        status: str,
+        destination: str = DESTINATION_HUGGING_FACE,
+    ) -> list[tuple[float, dict[str, Any], dict[str, Any]]]:
+        """List the jobs ``requests_with_status`` lists, each with its receipt too."""
         with self._sessions() as session:
             rows = session.execute(
-                select(HandoverJob.created_at, HandoverJob.request).where(
+                select(
+                    HandoverJob.created_at, HandoverJob.request, HandoverJob.receipt
+                ).where(
                     HandoverJob.destination == destination,
                     HandoverJob.target == target,
                     HandoverJob.kind == kind,
                     HandoverJob.status == status,
                 )
             )
-            return [(created_at, dict(request)) for created_at, request in rows]
+            return [
+                (created_at, dict(request), dict(receipt))
+                for created_at, request, receipt in rows
+            ]
 
     def job_receipt(
         self, handover_id: str, destination: str = DESTINATION_HUGGING_FACE
