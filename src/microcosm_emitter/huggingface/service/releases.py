@@ -44,6 +44,16 @@ each other. So:
   it is ``ORDER_WINDOW_SECONDS`` older than the Hub's date for the last
   commit to ``releases.json``, by which point every change requested before
   it has expired.
+- A change that sets ``current`` and names ``expected_current_build`` (the
+  current build its caller read before handing it over, which every request
+  built with this interface release names) is also overtaken when the
+  record at the head it commits on names another current build: a change
+  requested earlier may have landed since the caller read it. Such a
+  promotion is refused with ``CURRENT_BUILD_CHANGED``, and such a
+  publication adds its build and leaves ``current`` as it is. The check
+  runs on every attempt, so again after a stale-parent refusal. A promotion
+  of the build that is already current is not checked: it is found
+  unchanged.
 - A withdrawal, and a publication that only adds a build, never change
   ``current``: they are never overtaken, never count as newer, and add no
   time. A withdrawal cannot conflict with a change to ``current`` either:
@@ -93,12 +103,15 @@ from microcosm_emitter.huggingface.service.promotion_reports import (
 )
 from microcosm_emitter.huggingface.service.queue import sha256_file
 from microcosm_emitter.huggingface.service.release_order import (
+    CURRENT_BUILD_CHANGED,
     RELEASE_CHANGE_EXPIRY_SECONDS,
     _as_written,
     _newest_per_release,
     _newest_requests_on_record,
     _newest_requests_text,
     _within_order_window,
+    current_build_changed_text,
+    expected_build_differs,
 )
 from microcosm_emitter_interface.publication import (
     PromoteBuild,
@@ -282,8 +295,18 @@ def _commit_message(
     return f"{title} [newest requests: {_newest_requests_text(newest_requests)}]"
 
 
-def _not_made_current(change: PublishRelease, record: ReleasesRecord) -> str:
+def _not_made_current(
+    change: PublishRelease, record: ReleasesRecord, *, current_build_changed: bool
+) -> str:
     current = record.releases[change.release].current
+    if current_build_changed:
+        reason = current_build_changed_text(
+            change.release, current, change.expected_current_build
+        )
+        return (
+            f"Build {change.build} of {change.release} was published but not "
+            f"made current: {reason}."
+        )
     now_current = (
         f"the current build is {current}"
         if current is not None
@@ -333,13 +356,17 @@ class _ReleaseOrder:
     ``newest_requests`` is each release's newest request time so far. The
     order is never changed: the commit's message uses a copy that adds this
     change's time. ``record_commit`` is the commit that last changed
-    ``releases.json`` at the head, when the Hub reports it.
+    ``releases.json`` at the head, when the Hub reports it. ``overtaken``
+    is true when a newer request landed, or when ``current_build_changed``:
+    no newer request landed, but the head's record names another current
+    build than the change expected.
     """
 
     newest_requests: Mapping[str, float]
     record_committed_at: float | None
     changes_current: bool
     overtaken: bool
+    current_build_changed: bool
     makes_current: bool
     record_commit: str | None
 
@@ -409,7 +436,9 @@ def _attempt_release_change(
     if isinstance(read, ReleaseOutcome):
         return read
     on_record, record_committed_at, record_commit = read
-    order = _release_order(write, on_record, record_committed_at, record_commit)
+    order = _release_order(
+        write, state.before, on_record, record_committed_at, record_commit
+    )
     after = _checked_record(repository, write, state, record, order)
     if isinstance(after, ReleaseOutcome):
         return after
@@ -434,20 +463,31 @@ def _read_head_state(repository: DatasetRepository) -> _HeadState:
 
 def _release_order(
     write: _ReleaseWrite,
+    before: ReleasesRecord | None,
     on_record: Mapping[str, float],
     record_committed_at: float | None,
     record_commit: str | None,
 ) -> _ReleaseOrder:
-    """Compare the change with the newest landed changes to its release."""
+    """Compare the change with the newest landed changes to its release.
+
+    ``before`` is the record at the head this attempt commits on, whose
+    current build a change naming ``expected_current_build`` must expect.
+    """
     change = write.change
     newest_requests = _newest_per_release(on_record, write.newest_local_requests or {})
     newest_for_release = newest_requests.get(change.release)
     changes_current = sets_current(change)
-    overtaken = (
+    newer_change_landed = (
         changes_current
         and newest_for_release is not None
         and newest_for_release > write.requested
     )
+    current_build_changed = (
+        changes_current
+        and not newer_change_landed
+        and expected_build_differs(change, current_build(before, change.release))
+    )
+    overtaken = newer_change_landed or current_build_changed
     makes_current = (
         isinstance(change, PublishRelease) and change.make_current and not overtaken
     )
@@ -456,6 +496,7 @@ def _release_order(
         record_committed_at=record_committed_at,
         changes_current=changes_current,
         overtaken=overtaken,
+        current_build_changed=current_build_changed,
         makes_current=makes_current,
         record_commit=record_commit,
     )
@@ -470,11 +511,23 @@ def _checked_record(
 ) -> ReleasesRecord | ReleaseOutcome:
     """Return the record after the change, or the outcome that stops it.
 
-    The change is refused when a newer change overtook a promotion, or when
-    the new record or the commit would break a rule; it stays pending when
-    the checks could not read the files they need.
+    The change is refused when a newer change, or another current build
+    than it expected, overtook a promotion, or when the new record or the
+    commit would break a rule; it stays pending when the checks could not
+    read the files they need.
     """
     change = write.change
+    if order.current_build_changed and isinstance(change, PromoteBuild):
+        reason = current_build_changed_text(
+            change.release,
+            current_build(state.before, change.release),
+            change.expected_current_build,
+        )
+        return _refused(
+            CURRENT_BUILD_CHANGED,
+            f"{reason[0].upper()}{reason[1:]}; request it again, as a new "
+            "request, if it is still wanted.",
+        )
     if order.overtaken and isinstance(change, PromoteBuild):
         return _refused(
             NEWER_CHANGE_LANDED,
@@ -612,7 +665,9 @@ def _commit_release_record(
             return None
         return _pending(UPLOAD_FAILED)
     note = (
-        _not_made_current(change, after)
+        _not_made_current(
+            change, after, current_build_changed=order.current_build_changed
+        )
         if order.overtaken and isinstance(change, PublishRelease)
         else None
     )

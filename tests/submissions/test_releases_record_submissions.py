@@ -12,6 +12,7 @@ import hashlib
 import json
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 from given_token import given_token_variables
 
@@ -79,6 +80,7 @@ def publish(controls, build, *, make_current, request_id, report=None):
         make_current=make_current,
         files=files,
         request_id=request_id,
+        **NO_EXPECTED_CURRENT_BUILD,
     ).message()
     controls.module.query(message)
     controls.module.delivery.run_cycle()

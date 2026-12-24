@@ -76,8 +76,13 @@ DATASET_BUNDLE = "dataset_bundle"
 #: waits for an emitter that has this kind, and is stored as
 #: ``release_change`` once it settles.
 RELEASE_CHANGE_V2 = "release_change_v2"
-#: The two kinds of release-change job, which this emitter treats alike.
-RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2})
+#: A release change that names ``expected_current_build``, which emitter
+#: releases before this kind existed would drop, making the change current
+#: whatever the current build is now. It too waits for an emitter that has
+#: this kind, and is stored as ``release_change`` once it settles.
+RELEASE_CHANGE_V3 = "release_change_v3"
+#: The kinds of release-change job, which this emitter treats alike.
+RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2, RELEASE_CHANGE_V3})
 SUPPORTED_JOB_KINDS = frozenset(
     {DATASET_BUNDLE, STAGED_BUNDLE_DELETION, *RELEASE_CHANGE_KINDS}
 )
@@ -130,6 +135,8 @@ class LeaseRenewal:
 
 def release_change_kind(request: Mapping[str, Any]) -> str:
     """Return the job kind a release change's queued request is queued under."""
+    if "expected_current_build" in request:
+        return RELEASE_CHANGE_V3
     files = request.get("files")
     adds_report = isinstance(files, list) and any(
         isinstance(item, dict) and item.get("role") == VERIFICATION_REPORT_ROLE
@@ -513,7 +520,11 @@ class HuggingFaceDelivery:
             files=result.kept_files,
             # Once settled it is listed as earlier releases list a landed
             # change, so they still order their changes after it.
-            settled_kind=RELEASE_CHANGE if job.kind == RELEASE_CHANGE_V2 else None,
+            settled_kind=(
+                RELEASE_CHANGE
+                if job.kind in {RELEASE_CHANGE_V2, RELEASE_CHANGE_V3}
+                else None
+            ),
         )
 
     def _deliver_job(self, hub: DatasetRepository, held: HeldLeases) -> bool:

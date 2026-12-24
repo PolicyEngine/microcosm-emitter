@@ -8,6 +8,7 @@ import threading
 import time
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY, STAGING_REPOSITORY
 
 from microcosm_emitter.core.constants import (
@@ -437,6 +438,7 @@ def test_hugging_face_commits_land_during_a_held_collector_upload(
                 bytes=manifest.stat().st_size,
             ),
         ),
+        **NO_EXPECTED_CURRENT_BUILD,
     )
     controls.module.query(publication.message())
 

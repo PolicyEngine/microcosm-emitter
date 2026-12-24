@@ -1,24 +1,28 @@
-"""The request times by which the release writer keeps changes in order.
+"""The request times and expected builds by which the writer keeps changes in order.
 
 ``releases.py`` describes the order these keep (its section **Order**): each
 release's newest request time is written at the end of the title of every
 writer commit, ``[newest requests: <release>=<time>; ...]``, read back from
 the commit that last changed ``releases.json``, and dropped once it is older
-than ``ORDER_WINDOW_SECONDS``. These helpers use nothing else of the writer.
+than ``ORDER_WINDOW_SECONDS``; and a change that names
+``expected_current_build`` is compared with the current build in the record
+it commits on. These helpers use nothing else of the writer.
 """
 
 from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
+from microcosm_emitter_interface.publication import PromoteBuild, PublishRelease
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from microcosm_emitter.huggingface.service.hub import DatasetRepository
+    from microcosm_emitter_interface.publication import ReleaseChange
 
 #: How long a release change may stay pending: long enough for a Hub outage
 #: or a few backoffs (at most five minutes apart), short enough that an old
@@ -143,3 +147,43 @@ def _within_order_window(
         for release, seconds in newest_requests.items()
         if seconds >= oldest_kept
     }
+
+
+#: A promotion's refusal code when the release's current build is no longer
+#: the one its caller read (``expected_current_build``).
+CURRENT_BUILD_CHANGED: Final = "CURRENT_BUILD_CHANGED"
+
+
+def expected_build_differs(change: ReleaseChange, current: str | None) -> bool:
+    """Return whether the change expected another current build than ``current``.
+
+    ``current`` is the release's current build in the record the writer
+    commits on, ``None`` when it has none. A change that names no expected
+    build (a withdrawal, or a change from an earlier interface release) is
+    never checked, and neither is a promotion of the build that is already
+    current, so that it is found unchanged whatever it expected.
+    """
+    if not isinstance(change, PublishRelease | PromoteBuild):
+        return False
+    if not change.names_expected_current_build:
+        return False
+    if isinstance(change, PromoteBuild) and change.build == current:
+        return False
+    return change.expected_current_build != current
+
+
+def current_build_changed_text(
+    release: str, current: str | None, expected: str | None
+) -> str:
+    """Say which build is current and which one the caller read, in lowercase."""
+    now = (
+        f"the current build of {release} is {current}"
+        if current is not None
+        else f"the release {release} has no current build"
+    )
+    read = (
+        f"the caller read {expected} as current"
+        if expected is not None
+        else "the caller read no current build"
+    )
+    return f"{now}, but {read} before handing this change over"

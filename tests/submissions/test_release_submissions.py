@@ -9,6 +9,7 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 from given_token import given_token_variables
 
@@ -93,6 +94,7 @@ def publication(
         make_current=make_current,
         files=files,
         request_id=request_id,
+        **NO_EXPECTED_CURRENT_BUILD,
     ).message()
     if collector is not None:
         message["collector"] = collector.message()

@@ -12,6 +12,7 @@ import hashlib
 import json
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 
 from microcosm_emitter.huggingface.service.hub import DatasetRepository
@@ -70,12 +71,17 @@ def publish_request(tmp_path, build, *, report=REPORT, **options):
         release_role="national_default",
         files=tuple(files),
         **{"make_current": False, **options},
+        **NO_EXPECTED_CURRENT_BUILD,
     )
 
 
 def promotion(build, **options):
     return PromoteBuild(
-        repository=PRIVATE_REPOSITORY, release=NATIONAL, build=build, **options
+        repository=PRIVATE_REPOSITORY,
+        release=NATIONAL,
+        build=build,
+        **options,
+        **NO_EXPECTED_CURRENT_BUILD,
     )
 
 

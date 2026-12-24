@@ -184,6 +184,7 @@ def publication(**changes: object) -> PublishRelease:
         "make_current": True,
         "files": release_files(),
         "request_id": "release-request-1",
+        "expected_current_build": None,
     }
     values.update(changes)
     return PublishRelease(**values)
@@ -245,6 +246,7 @@ def record_change(noun: str, **changes: object) -> PromoteBuild | WithdrawBuild:
         "release": RELEASE,
         "build": BUILD,
         "request_id": "release-request-1",
+        **({"expected_current_build": None} if change_type is PromoteBuild else {}),
     }
     values.update(changes)
     return change_type(**values)
