@@ -17,7 +17,7 @@ import json
 from datetime import UTC, datetime
 
 import pytest
-from fake_hugging_face import PRIVATE_REPOSITORY
+from fake_hugging_face import PRIVATE_REPOSITORY, FakeHubHTTPError
 
 from microcosm_emitter.huggingface.service.hub import DatasetRepository
 from microcosm_emitter.huggingface.service.releases import apply_release_change
@@ -267,3 +267,114 @@ def test_a_change_naming_an_expected_current_build_is_queued_as_release_change_v
     assert claimed == {
         ("release_change_v3", request.handover_id()) for request in requests
     }
+
+
+def test_a_newer_change_that_also_landed_still_refuses_with_newer_change_landed(
+    hub, tmp_path
+):
+    """Both rules overtake the promotion; the order by request time is named."""
+    publish_three(hub, tmp_path)
+    newer = promotion(THIRD_BUILD, expected_current_build=FIRST_BUILD)
+    assert apply_requested_at(hub, newer, 300.0).status == "published"
+
+    outcome = apply_requested_at(
+        hub, promotion(SECOND_BUILD, expected_current_build=FIRST_BUILD), 200.0
+    )
+
+    assert (outcome.status, outcome.error_code) == ("refused", "NEWER_CHANGE_LANDED")
+    assert current_of(hub) == THIRD_BUILD
+
+
+def hand_over(controls, request):
+    return controls.module.query(request.message())["receipt"]
+
+
+def receipt_of(controls, request):
+    return controls.module.query(
+        {
+            "protocol_version": 1,
+            "command": "handover_receipt",
+            "handover_id": request.handover_id(),
+        }
+    )["receipt"]
+
+
+def status_of(receipt):
+    return receipt["status"], receipt["error_code"]
+
+
+def land_here(controls, request):
+    """Hand ``request`` over to this machine's emitter and deliver it."""
+    hand_over(controls, request)
+    controls.module.delivery.run_cycle()
+    controls.clock.advance(1)
+    return receipt_of(controls, request)
+
+
+def publish_three_here(controls):
+    """Publish ``FIRST_BUILD`` as current and two more builds, from this machine."""
+    first = publish_request(
+        controls.tmp_path, FIRST_BUILD, make_current=True, expected_current_build=None
+    )
+    assert status_of(land_here(controls, first)) == ("published", None)
+    for build in (SECOND_BUILD, THIRD_BUILD):
+        listed = publish_request(
+            controls.tmp_path, build, expected_current_build=FIRST_BUILD
+        )
+        assert status_of(land_here(controls, listed)) == ("published", None)
+
+
+def test_a_landed_release_change_v3_is_stored_as_release_change(hugging_face_module):
+    """Earlier emitter releases order their changes by ``release_change`` rows."""
+    controls = hugging_face_module
+    publish_three_here(controls)
+
+    landed = controls.module.queue.requests_with_status(
+        PRIVATE_REPOSITORY, kind="release_change", status="published"
+    )
+
+    assert [request["build"] for _, request in landed] == [
+        FIRST_BUILD,
+        SECOND_BUILD,
+        THIRD_BUILD,
+    ]
+    assert all("expected_current_build" in request for _, request in landed)
+
+
+def test_a_publication_not_made_current_does_not_count_as_a_newer_change_here(
+    hugging_face_module,
+):
+    """The machine's own order leaves out a publication the check kept from current.
+
+    The publication's caller read ``releases.json`` before another machine's
+    promotion landed. A promotion requested before the publication, by a
+    caller that read the build now current, still lands after it.
+    """
+    controls = hugging_face_module
+    publish_three_here(controls)
+    other_machine = apply_release_change(
+        DatasetRepository(PRIVATE_REPOSITORY, controls.hub),
+        promotion(SECOND_BUILD, expected_current_build=FIRST_BUILD),
+        published_at="2026-10-20T00:00:00+00:00",
+        requested_at=controls.clock(),
+    )
+    assert other_machine.status == "published"
+    controls.clock.advance(1)
+    controls.hub.fail_next("create_commit", FakeHubHTTPError(503))
+    queued = promotion(THIRD_BUILD, expected_current_build=SECOND_BUILD)
+    assert status_of(land_here(controls, queued)) == ("pending", "UPLOAD_FAILED")
+    stale = publish_request(
+        controls.tmp_path,
+        FOURTH_BUILD,
+        make_current=True,
+        expected_current_build=FIRST_BUILD,
+    )
+    stale_receipt = land_here(controls, stale)
+    assert status_of(stale_receipt) == ("published", None)
+    assert stale_receipt["current"] == SECOND_BUILD
+
+    controls.clock.advance(600)
+    controls.module.delivery.run_cycle()
+
+    assert status_of(receipt_of(controls, queued)) == ("published", None)
+    assert current_of(controls.hub) == THIRD_BUILD
