@@ -36,7 +36,8 @@ each other. So:
   builds and the newer request's build is current (plan item 5).
 - The writer knows which changes landed from two places: this machine's
   queue (its own changes that set ``current`` and landed, including ones
-  that left the record unchanged), and the title of the commit that last
+  that left the record unchanged; a publication only when it made its build
+  current), and the title of the commit that last
   changed ``releases.json``, which ends
   ``[newest requests: <release>=<time>; ...]``: for each release, the newest
   request time of the changes applied to it that set ``current``. Every

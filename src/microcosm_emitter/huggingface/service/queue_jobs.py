@@ -375,16 +375,37 @@ class HandoverJobs:
         Each item is the time the job was handed over, by this machine's clock,
         and its request.
         """
+        return [
+            (created_at, request)
+            for created_at, request, _ in self.jobs_with_status(
+                target, kind=kind, status=status, destination=destination
+            )
+        ]
+
+    def jobs_with_status(
+        self,
+        target: str,
+        *,
+        kind: str,
+        status: str,
+        destination: str = DESTINATION_HUGGING_FACE,
+    ) -> list[tuple[float, dict[str, Any], dict[str, Any]]]:
+        """List the jobs ``requests_with_status`` lists, each with its receipt too."""
         with self._sessions() as session:
             rows = session.execute(
-                select(HandoverJob.created_at, HandoverJob.request).where(
+                select(
+                    HandoverJob.created_at, HandoverJob.request, HandoverJob.receipt
+                ).where(
                     HandoverJob.destination == destination,
                     HandoverJob.target == target,
                     HandoverJob.kind == kind,
                     HandoverJob.status == status,
                 )
             )
-            return [(created_at, dict(request)) for created_at, request in rows]
+            return [
+                (created_at, dict(request), dict(receipt))
+                for created_at, request, receipt in rows
+            ]
 
     def job_receipt(
         self, handover_id: str, destination: str = DESTINATION_HUGGING_FACE

@@ -45,7 +45,7 @@ from microcosm_emitter.submissions.planning import (
     wants_releases_record,
 )
 from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
-from microcosm_emitter_interface.publication import RELEASE_CHANGE
+from microcosm_emitter_interface.publication import RELEASE_CHANGE, PublishRelease
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
 from microcosm_emitter_interface.verification_reports import VERIFICATION_REPORT_ROLE
 
@@ -624,22 +624,30 @@ class HuggingFaceDelivery:
         """Return when each release's newest landed ``current`` change was handed over.
 
         Only the release changes in this machine's queue for ``repository`` that
-        are ``published`` and set ``current`` (see ``sets_current``) count.
+        are ``published`` and set ``current`` (see ``sets_current``) count, and
+        a publication only when its receipt names its build as current (or
+        names no current build, as receipts before that field did not): one
+        that was kept from current, because a newer change landed or the
+        release's current build was not the one it expected, did not change
+        ``current``, so no later change must follow it.
         """
         newest_requests: dict[str, float] = {}
         landed = [
             item
             for kind in sorted(RELEASE_CHANGE_KINDS)
-            for item in self.queue.requests_with_status(
+            for item in self.queue.jobs_with_status(
                 repository, kind=kind, status="published"
             )
         ]
-        for created_at, request in landed:
+        for created_at, request, receipt in landed:
             try:
                 change = release_change_from_message(request)
             except RequestRefusedError:
                 continue
-            if sets_current(change):
+            made_current = not isinstance(change, PublishRelease) or (
+                receipt.get("current", change.build) == change.build
+            )
+            if sets_current(change) and made_current:
                 newest_requests[change.release] = max(
                     newest_requests.get(change.release, created_at), created_at
                 )

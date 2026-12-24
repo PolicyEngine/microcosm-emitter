@@ -566,16 +566,16 @@ class ReleaseReceipt(TypedDict):
     change to ``current`` of the same release (a promotion, or a publication
     that makes its build current), requested after it, landed first;
     ``CURRENT_BUILD_CHANGED`` when a promotion's ``expected_current_build``
-    is no longer the release's current build when it commits. Request such
-    a change again, as a new request, if it is still wanted. A withdrawal
-    never changes ``current``, so it is never refused for order. A
-    publication that makes its build current is never refused for being
+    is no longer the release's current build when it commits, and no newer
+    change landed (``NEWER_CHANGE_LANDED`` is named when both apply).
+    Request such a change again, as a new request, if it is still wanted. A
+    withdrawal never changes ``current``, so it is never refused for order.
+    A publication that makes its build current is never refused for being
     overtaken, or for its expected current build: it is ``published`` with
-    its build listed, ``current`` left as it is, and a ``message`` that
-    says so. Another
-    machine's newer change that left ``releases.json`` unchanged is not
-    seen; only the hour's expiry bounds how late an older change to that
-    release can land after it.
+    its build listed, ``current`` left as it is, and a ``message`` that says
+    so. Another machine's newer change that left ``releases.json`` unchanged
+    is not seen; only the hour's expiry bounds how late an older change to
+    that release can land after it.
 
     ``current`` says which build is current. On a ``published`` receipt it is
     the release's current build in ``releases.json`` once this change was
