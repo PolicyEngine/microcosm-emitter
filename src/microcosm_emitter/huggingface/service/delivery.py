@@ -46,7 +46,7 @@ from microcosm_emitter.submissions.planning import (
     wants_releases_record,
 )
 from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
-from microcosm_emitter_interface.publication import RELEASE_CHANGE, PublishRelease
+from microcosm_emitter_interface.publication import RELEASE_CHANGE
 from microcosm_emitter_interface.releases import RELEASES_RECORD_PATH
 from microcosm_emitter_interface.verification_reports import VERIFICATION_REPORT_ROLE
 
@@ -80,7 +80,8 @@ RELEASE_CHANGE_V2 = "release_change_v2"
 #: A release change that names ``expected_current_build``, which emitter
 #: releases before this kind existed would drop, making the change current
 #: whatever the current build is now. It too waits for an emitter that has
-#: this kind, and is stored as ``release_change`` once it settles.
+#: this kind, and is stored as ``release_change`` once it settles, unless it
+#: is a publication kept from current (see ``settled_release_kind``).
 RELEASE_CHANGE_V3 = "release_change_v3"
 #: The kinds of release-change job, which this emitter treats alike.
 RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2, RELEASE_CHANGE_V3})
@@ -152,6 +153,19 @@ def release_change_kind(request: Mapping[str, Any]) -> str:
     return RELEASE_CHANGE_V2 if needs_this_kind else RELEASE_CHANGE
 
 
+def kept_from_current(request: Mapping[str, Any], current: str | None) -> bool:
+    """Whether a publication asked to make its build current, and ``current`` is not it.
+
+    ``current`` is the current build its landing left, as its receipt says.
+    A publication is kept from current when a newer change to ``current``
+    landed first, when the release's current build was not the one it
+    expected, or when it was found already published after another build
+    became current. It did not change ``current``, so no change ordered by
+    request time must follow it.
+    """
+    return makes_current(request) and current != request.get("build")
+
+
 def settled_release_kind(
     kind: str, request: Mapping[str, Any], result: _JobResult
 ) -> str | None:
@@ -160,16 +174,16 @@ def settled_release_kind(
     A ``release_change_v2`` or ``release_change_v3`` row is stored as
     ``release_change``, so that earlier emitter releases on the machine list
     it as a landed change and still order their changes to ``current`` after
-    it. A ``release_change_v3`` publication with ``make_current`` that was
-    published without making its build current keeps its kind: those
-    releases count every landed publication with ``make_current`` as a
-    change to ``current``, and one that the expected-build check kept from
-    current has a request time newer than the change that set it.
+    it. A published ``release_change_v3`` publication kept from current (see
+    ``kept_from_current``) keeps its kind: those releases count every landed
+    publication with ``make_current`` as a change to ``current``, and its
+    request time can be newer than the change that set it, which would make
+    changes requested before it look overtaken.
     """
-    if kind == RELEASE_CHANGE_V3 and (
-        result.status == "published"
-        and makes_current(request)
-        and result.current != request.get("build")
+    if (
+        kind == RELEASE_CHANGE_V3
+        and result.status == "published"
+        and kept_from_current(request, result.current)
     ):
         return None
     return RELEASE_CHANGE if kind in {RELEASE_CHANGE_V2, RELEASE_CHANGE_V3} else None
@@ -643,10 +657,8 @@ class HuggingFaceDelivery:
 
         Only the release changes in this machine's queue for ``repository`` that
         are ``published`` and set ``current`` (see ``sets_current``) count, and
-        a publication only when its receipt names its build as current: one
-        that was kept from current, because a newer change landed or the
-        release's current build was not the one it expected, did not change
-        ``current``, so no later change must follow it.
+        a publication only when it was not kept from current (see
+        ``kept_from_current``), the same rule ``settled_release_kind`` applies.
         """
         newest_requests: dict[str, float] = {}
         landed = [
@@ -661,10 +673,9 @@ class HuggingFaceDelivery:
                 change = release_change_from_message(request)
             except RequestRefusedError:
                 continue
-            made_current = not isinstance(change, PublishRelease) or (
-                receipt.get("current") == change.build
-            )
-            if sets_current(change) and made_current:
+            if sets_current(change) and not kept_from_current(
+                request, receipt.get("current")
+            ):
                 newest_requests[change.release] = max(
                     newest_requests.get(change.release, created_at), created_at
                 )
