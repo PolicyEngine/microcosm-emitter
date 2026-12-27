@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 
 import microcosm_emitter_interface
 from microcosm_emitter_interface.bundles import (
@@ -77,6 +78,7 @@ def fixture_publication(
             )
             for entry in recorded["files"]
         ),
+        **NO_EXPECTED_CURRENT_BUILD,
     )
 
 
@@ -85,7 +87,9 @@ def described_record_change(
 ) -> PromoteBuild | WithdrawBuild:
     """Return the promotion or withdrawal its ``-with-collector`` fixture records."""
     assert "collector" in {field.name for field in dataclasses.fields(change_type)}
+    earlier = NO_EXPECTED_CURRENT_BUILD if change_type is PromoteBuild else {}
     return change_type(
+        **earlier,
         repository=FIXTURE_PRIVATE_REPOSITORY,
         release="fixture-release",
         build="fixture-build",
@@ -121,6 +125,7 @@ def reported_promotion(*, forced: bool) -> PromoteBuild:
             request_id="fixture-request-forced",
             verification_report_sha256=FIXTURE_REPORT_SHA256,
             forced_reason=FIXTURE_FORCED_REASON,
+            **NO_EXPECTED_CURRENT_BUILD,
         )
     return PromoteBuild(
         repository=FIXTURE_PRIVATE_REPOSITORY,
@@ -134,6 +139,7 @@ def reported_promotion(*, forced: bool) -> PromoteBuild:
             licensed_data=True,
             release="fixture-release",
         ),
+        **NO_EXPECTED_CURRENT_BUILD,
     )
 
 
@@ -426,6 +432,7 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
             release="fixture-release",
             build="fixture-build",
             request_id="fixture-request",
+            **NO_EXPECTED_CURRENT_BUILD,
         ),
         wait_seconds=0,
     ),
@@ -449,6 +456,33 @@ SENT_BY: dict[str, Callable[[EmitterClient, Path], Any]] = {
     ),
     "huggingface-promote-build-forced": lambda client, directory: client.promote_build(
         reported_promotion(forced=True), wait_seconds=0
+    ),
+    "huggingface-publish-release-with-expected-current": lambda client, directory: (
+        client.publish_release(
+            dataclasses.replace(
+                fixture_publication(
+                    directory,
+                    fixture_name="huggingface-publish-release-with-expected-current",
+                    build="fixture-build-expecting",
+                    request_id="fixture-request-expecting",
+                ),
+                expected_current_build="fixture-build",
+                names_expected_current_build=True,
+            ),
+            wait_seconds=0,
+        )
+    ),
+    "huggingface-promote-build-with-expected-current": lambda client, directory: (
+        client.promote_build(
+            PromoteBuild(
+                repository=FIXTURE_PRIVATE_REPOSITORY,
+                release="fixture-release",
+                build="fixture-build",
+                request_id="fixture-request-expecting",
+                expected_current_build=None,
+            ),
+            wait_seconds=0,
+        )
     ),
     "huggingface-read-back-run-files": lambda client, directory: (
         client.read_back_run_files(

@@ -371,8 +371,13 @@ class WriteAccess(TypedDict):
     """Whether a remote stage could work, checked before a long build.
 
     ``credential`` is ``missing`` without ``HF_TOKEN``, ``HUGGINGFACE_TOKEN``
-    or a saved login. ``can_write`` is ``None`` when the Hub does not describe
-    the token's scope; then only the upload itself proves it.
+    or a saved login. ``can_write`` needs a token whose scope allows the write
+    and, for an organisation's repository, the account's role ``write`` or
+    ``admin`` there, as ``whoami`` reports it. A fine-grained token keeps its
+    scope's answer when the Hub gives no role, as it does for a token scoped
+    only to repositories. ``can_write`` is ``None`` when the Hub does not
+    describe the token's scope, or lists no organisations, or gives a classic
+    token's account no role; then only the upload itself proves it.
     """
 
     status: Literal["checked", "unavailable"]

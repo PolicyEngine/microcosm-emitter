@@ -1,0 +1,18 @@
+{
+  "protocol_version": 1,
+  "module": "huggingface",
+  "kind": "query",
+  "sequence": 22,
+  "body": {
+    "protocol_version": 1,
+    "command": "promote_build",
+    "request_id": "fixture-request-expecting",
+    "repository": "policyengine/fixture-private",
+    "release": "fixture-release",
+    "build": "fixture-build",
+    "expected_current_build": null
+  },
+  "response_keys": [
+    "receipt"
+  ]
+}

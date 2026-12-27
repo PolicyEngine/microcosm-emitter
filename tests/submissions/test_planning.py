@@ -14,9 +14,10 @@ from microcosm_emitter.submissions.planning import (
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 #: The roles the collector accepts for each submission kind: the keys of
 #: ``ROLE_RULES`` in ``telemetry_collector/submissions.py`` of
-#: PolicyEngine/microcosm-collector at 71084c1. The collector refuses a whole
-#: submission that names any other role, and the emitter treats that refusal
-#: as final, so update this copy only from the collector's deployed code.
+#: PolicyEngine/microcosm-collector at aeeb7b2, the commit deployed to
+#: production on 2026-12-22. The collector refuses a whole submission that
+#: names any other role, and the emitter treats that refusal as final, so
+#: update this copy only from the collector's deployed code.
 COLLECTOR_ROLES = {
     "calibration-diagnostics": {
         "calibration_diagnostics",
@@ -25,6 +26,7 @@ COLLECTOR_ROLES = {
         "demographics",
         "parent_build_manifest",
         "reform_validation",
+        "verification_report",
     },
     "orrery-inputs": {"schema", "execution_overlay", "upstream", "evidence"},
     "releases-record": {"releases_record"},
@@ -251,3 +253,38 @@ def test_each_kind_sends_every_role_the_collector_accepts_and_no_other() -> None
     sent[RELEASES_RECORD_KIND] = {RELEASES_RECORD_ROLE}
 
     assert sent == COLLECTOR_ROLES
+
+
+def test_a_bundle_and_a_publication_plan_their_verification_report() -> None:
+    """Each plans it in its ``calibration-diagnostics`` submission."""
+    report = entry("verification_report.json", "verification_report", b"{}")
+    bundle = bundle_request(
+        [
+            *SIDECARS,
+            entry("calibration_diagnostics.json", "calibration_diagnostics"),
+            report,
+        ],
+        collector=PROVENANCE,
+    )
+    publication = publication_request(
+        [
+            entry("release_manifest.json", "release_manifest"),
+            entry("microcosm_us_2024.h5", "dataset"),
+            entry("calibration_diagnostics.json", "calibration_diagnostics"),
+            report,
+        ]
+    )
+
+    for request in (bundle, publication):
+        [planned] = planned_submissions(request, REVISION)
+        assert planned.kind == "calibration-diagnostics"
+        assert {
+            "name": "verification_report.json",
+            "role": "verification_report",
+            "size": 2,
+            "sha256": hashlib.sha256(b"{}").hexdigest(),
+        } in planned.body["files"]
+        assert planned.local_paths["verification_report.json"] == (
+            "/builds/uk/verification_report.json"
+        )
+    assert "verification_report.json" in submitted_file_names(publication)

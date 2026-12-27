@@ -397,10 +397,17 @@ def release_change_from_message(message: Mapping[str, Any]) -> ReleaseChange:
     """Return the typed change a message describes; ``RequestRefusedError`` if invalid.
 
     Only the message's shape is checked here, so the worker can rebuild the
-    typed change from the queued message.
+    typed change from the queued message. A publication or promotion reads
+    ``expected_current_build`` when the key is present (a build identifier,
+    or null); a message without the key, from an earlier interface release,
+    names no expected build.
     """
     require_supported_version(message)
     command = message.get("command")
+    expected = {
+        "expected_current_build": message.get("expected_current_build"),
+        "names_expected_current_build": "expected_current_build" in message,
+    }
     try:
         if command == "publish_release":
             entries = _file_entries(message)
@@ -413,6 +420,7 @@ def release_change_from_message(message: Mapping[str, Any]) -> ReleaseChange:
                 request_id=message.get("request_id"),
                 collector=_collector_provenance(message.get("collector")),
                 forced_reason=message.get("forced_reason"),
+                **expected,
                 files=tuple(
                     ReleaseFile(
                         name=entry.get("name"),
@@ -433,6 +441,7 @@ def release_change_from_message(message: Mapping[str, Any]) -> ReleaseChange:
                 collector=_collector_provenance(message.get("collector")),
                 verification_report_sha256=message.get("verification_report_sha256"),
                 forced_reason=message.get("forced_reason"),
+                **expected,
             )
         if command == "withdraw_build":
             return WithdrawBuild(

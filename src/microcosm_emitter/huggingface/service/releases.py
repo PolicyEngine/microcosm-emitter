@@ -36,7 +36,8 @@ each other. So:
   builds and the newer request's build is current (plan item 5).
 - The writer knows which changes landed from two places: this machine's
   queue (its own changes that set ``current`` and landed, including ones
-  that left the record unchanged), and the title of the commit that last
+  that left the record unchanged; a publication only when it made its build
+  current), and the title of the commit that last
   changed ``releases.json``, which ends
   ``[newest requests: <release>=<time>; ...]``: for each release, the newest
   request time of the changes applied to it that set ``current``. Every
@@ -44,6 +45,16 @@ each other. So:
   it is ``ORDER_WINDOW_SECONDS`` older than the Hub's date for the last
   commit to ``releases.json``, by which point every change requested before
   it has expired.
+- A change that sets ``current`` and names ``expected_current_build`` (the
+  current build its caller read before handing it over, which every request
+  built with this interface release names) is also overtaken when the
+  record at the head it commits on names another current build: a change
+  requested earlier may have landed since the caller read it. Such a
+  promotion is refused with ``CURRENT_BUILD_CHANGED``, and such a
+  publication adds its build and leaves ``current`` as it is. The check
+  runs on every attempt, so again after a stale-parent refusal. A promotion
+  of the build that is already current is not checked: it is found
+  unchanged.
 - A withdrawal, and a publication that only adds a build, never change
   ``current``: they are never overtaken, never count as newer, and add no
   time. A withdrawal cannot conflict with a change to ``current`` either:
@@ -68,11 +79,9 @@ out of the titles.
 
 from __future__ import annotations
 
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from microcosm_emitter.huggingface.service.hub import (
@@ -87,10 +96,24 @@ from microcosm_emitter.huggingface.service.hub import (
 )
 from microcosm_emitter.huggingface.service.promotion_reports import (
     commit_description,
+    current_before_change,
+    current_before_commit,
+    current_build,
     folder_commit_record,
     named_report_violations,
 )
 from microcosm_emitter.huggingface.service.queue import sha256_file
+from microcosm_emitter.huggingface.service.release_order import (
+    CURRENT_BUILD_CHANGED,
+    RELEASE_CHANGE_EXPIRY_SECONDS,
+    _as_written,
+    _newest_per_release,
+    _newest_requests_on_record,
+    _newest_requests_text,
+    _within_order_window,
+    current_build_changed_text,
+    expected_build_differs,
+)
 from microcosm_emitter_interface.publication import (
     PromoteBuild,
     PublishRelease,
@@ -121,23 +144,6 @@ NEWER_CHANGE_LANDED = "NEWER_CHANGE_LANDED"
 #: The change was still pending ``RELEASE_CHANGE_EXPIRY_SECONDS`` after it
 #: was handed over.
 REQUEST_EXPIRED = "REQUEST_EXPIRED"
-#: How long a release change may stay pending: long enough for a Hub outage
-#: or a few backoffs (at most five minutes apart), short enough that an old
-#: request never lands silently after the operator has moved on.
-RELEASE_CHANGE_EXPIRY_SECONDS = 3600.0
-#: How long a release's time stays in commit titles, counted back from the
-#: Hub's date for the last commit to ``releases.json`` (from the newest time
-#: listed when the Hub reports no date). A change requested before a dropped
-#: time was requested more than this long before that commit, so it has
-#: expired, unless its machine's clock is more than the window minus the
-#: expiry slow.
-ORDER_WINDOW_SECONDS = 2 * RELEASE_CHANGE_EXPIRY_SECONDS
-#: How far after the Hub's date for a writer commit a time in its title may
-#: be. Only a clock that runs fast records a later one; it is ignored.
-CLOCK_TOLERANCE_SECONDS = 300.0
-#: Ends the title of a writer commit once any change that sets ``current``
-#: has been applied.
-_NEWEST_REQUESTS = re.compile(r" \[newest requests: (?P<entries>[^\]]+)\]$")
 type ReleaseStatus = Literal["pending", "published", "refused"]
 
 
@@ -183,6 +189,12 @@ class ReleaseOutcome:
     for a described publication with ``make_current`` found already
     published, the one at the commit that added its folder (see
     ``_already_published``). It is ``None`` on every other status.
+
+    ``previous_current`` is the release's current build in ``releases.json``
+    at the parent of the commit that made the change, which the collector is
+    told with the change: always for a committed change, and whenever
+    ``record`` is set for a change with collector provenance. ``None`` when
+    there was none, and on every other outcome.
     """
 
     status: ReleaseStatus
@@ -193,6 +205,7 @@ class ReleaseOutcome:
     committed: bool = False
     current: str | None = None
     record: bytes | None = field(default=None, repr=False)
+    previous_current: str | None = None
 
 
 def _refused(code: str, message: str) -> ReleaseOutcome:
@@ -201,6 +214,23 @@ def _refused(code: str, message: str) -> ReleaseOutcome:
 
 def _pending(code: str) -> ReleaseOutcome:
     return ReleaseOutcome("pending", code, retry=True)
+
+
+def _read_from_hub[**Arguments, Result](
+    read: Callable[Arguments, Result],
+    *arguments: Arguments.args,
+    **options: Arguments.kwargs,
+) -> Result | ReleaseOutcome:
+    """Return what ``read`` returns, or a pending outcome if it raised.
+
+    For reads of the Hub (and of what it returned) whose failure is worth a
+    retry: ``REPOSITORY_UNAVAILABLE``.
+    """
+    try:
+        return read(*arguments, **options)
+    # Any failure reading the Hub leaves the change pending for a retry.
+    except Exception:  # noqa: BLE001
+        return _pending(REPOSITORY_UNAVAILABLE)
 
 
 def _preserved_files(change: PublishRelease) -> ReleaseOutcome | None:
@@ -230,112 +260,6 @@ def expired_change(requested_at: float, now: float) -> ReleaseOutcome | None:
         "The change did not land within an hour of its request; request it "
         "again if it is still wanted.",
     )
-
-
-def _request_time_text(seconds: float) -> str:
-    return datetime.fromtimestamp(seconds, UTC).isoformat(timespec="microseconds")
-
-
-def _request_time(text: str) -> float | None:
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed.timestamp() if parsed.tzinfo is not None else None
-
-
-def _as_written(seconds: float) -> float:
-    """``seconds`` as a commit title records it (to the microsecond)."""
-    written = _request_time(_request_time_text(seconds))
-    return seconds if written is None else written
-
-
-def _newest_requests_text(newest_requests: Mapping[str, float]) -> str:
-    return "; ".join(
-        f"{release}={_request_time_text(seconds)}"
-        for release, seconds in sorted(newest_requests.items())
-    )
-
-
-def _parsed_newest_requests(title: str | None) -> dict[str, float]:
-    """Each release's newest request time from a writer commit's title."""
-    match = _NEWEST_REQUESTS.search(title or "")
-    if match is None:
-        return {}
-    newest_requests: dict[str, float] = {}
-    for entry in match["entries"].split("; "):
-        release, separator, time_text = entry.partition("=")
-        seconds = _request_time(time_text) if separator else None
-        if release and seconds is not None:
-            newest_requests[release] = seconds
-    return newest_requests
-
-
-def _newest_requests_on_record(
-    repository: DatasetRepository, head: str, files: list[str]
-) -> tuple[dict[str, float], float | None, str | None]:
-    """Read the newest request times, and the date and ID of the record's last commit.
-
-    The times, one per release, come from the title of the commit that last
-    changed ``releases.json`` at ``head``, and the date is the Hub's for that
-    commit. The times are empty without a record, or when that commit was not
-    the writer's (P1's one-time migration, for example). A time more than
-    ``CLOCK_TOLERANCE_SECONDS`` after the Hub's date is left out. The date and
-    the ID are ``None`` when the Hub does not report them.
-    """
-    if RELEASES_RECORD_PATH not in files:
-        return {}, None, None
-    record_commit, title, committed_at = repository.last_commit_summary(
-        RELEASES_RECORD_PATH, revision=head
-    )
-    newest_requests = _parsed_newest_requests(title)
-    if committed_at is None:
-        return newest_requests, None, record_commit
-    latest_believable = committed_at + CLOCK_TOLERANCE_SECONDS
-    return (
-        {
-            release: seconds
-            for release, seconds in newest_requests.items()
-            if seconds <= latest_believable
-        },
-        committed_at,
-        record_commit,
-    )
-
-
-def _newest_per_release(*sources: Mapping[str, float]) -> dict[str, float]:
-    newest_requests: dict[str, float] = {}
-    for source in sources:
-        for release, seconds in source.items():
-            written = _as_written(seconds)
-            newest_requests[release] = max(
-                newest_requests.get(release, written), written
-            )
-    return newest_requests
-
-
-def _within_order_window(
-    newest_requests: Mapping[str, float], record_committed_at: float | None
-) -> dict[str, float]:
-    """Return the times a commit title still needs (see ``ORDER_WINDOW_SECONDS``).
-
-    The window ends at the Hub's date for the last commit to
-    ``releases.json``, so no machine's clock decides which times are dropped;
-    without that date, at the newest time listed.
-    """
-    if not newest_requests:
-        return {}
-    window_end = (
-        max(newest_requests.values())
-        if record_committed_at is None
-        else record_committed_at
-    )
-    oldest_kept = window_end - ORDER_WINDOW_SECONDS
-    return {
-        release: seconds
-        for release, seconds in newest_requests.items()
-        if seconds >= oldest_kept
-    }
 
 
 def sets_current(change: ReleaseChange) -> bool:
@@ -372,8 +296,18 @@ def _commit_message(
     return f"{title} [newest requests: {_newest_requests_text(newest_requests)}]"
 
 
-def _not_made_current(change: PublishRelease, record: ReleasesRecord) -> str:
+def _not_made_current(
+    change: PublishRelease, record: ReleasesRecord, *, current_build_changed: bool
+) -> str:
     current = record.releases[change.release].current
+    if current_build_changed:
+        reason = current_build_changed_text(
+            change.release, current, change.expected_current_build
+        )
+        return (
+            f"Build {change.build} of {change.release} was published but not "
+            f"made current: {reason}."
+        )
     now_current = (
         f"the current build is {current}"
         if current is not None
@@ -423,13 +357,17 @@ class _ReleaseOrder:
     ``newest_requests`` is each release's newest request time so far. The
     order is never changed: the commit's message uses a copy that adds this
     change's time. ``record_commit`` is the commit that last changed
-    ``releases.json`` at the head, when the Hub reports it.
+    ``releases.json`` at the head, when the Hub reports it. ``overtaken``
+    is true when a newer request landed, or when ``current_build_changed``:
+    no newer request landed, but the head's record names another current
+    build than the change expected.
     """
 
     newest_requests: Mapping[str, float]
     record_committed_at: float | None
     changes_current: bool
     overtaken: bool
+    current_build_changed: bool
     makes_current: bool
     record_commit: str | None
 
@@ -493,14 +431,15 @@ def _attempt_release_change(
         path.startswith(write.folder + "/") for path in state.files
     ):
         return _already_published(repository, write.change, record, state.head)
-    try:
-        on_record, record_committed_at, record_commit = _newest_requests_on_record(
-            repository, state.head, state.files
-        )
-    # Any failure reading the Hub leaves the change pending for a retry.
-    except Exception:  # noqa: BLE001
-        return _pending(REPOSITORY_UNAVAILABLE)
-    order = _release_order(write, on_record, record_committed_at, record_commit)
+    read = _read_from_hub(
+        _newest_requests_on_record, repository, state.head, state.files
+    )
+    if isinstance(read, ReleaseOutcome):
+        return read
+    on_record, record_committed_at, record_commit = read
+    order = _release_order(
+        write, state.before, on_record, record_committed_at, record_commit
+    )
     after = _checked_record(repository, write, state, record, order)
     if isinstance(after, ReleaseOutcome):
         return after
@@ -525,20 +464,31 @@ def _read_head_state(repository: DatasetRepository) -> _HeadState:
 
 def _release_order(
     write: _ReleaseWrite,
+    before: ReleasesRecord | None,
     on_record: Mapping[str, float],
     record_committed_at: float | None,
     record_commit: str | None,
 ) -> _ReleaseOrder:
-    """Compare the change with the newest landed changes to its release."""
+    """Compare the change with the newest landed changes to its release.
+
+    ``before`` is the record at the head this attempt commits on, whose
+    current build a change naming ``expected_current_build`` must expect.
+    """
     change = write.change
     newest_requests = _newest_per_release(on_record, write.newest_local_requests or {})
     newest_for_release = newest_requests.get(change.release)
     changes_current = sets_current(change)
-    overtaken = (
+    newer_change_landed = (
         changes_current
         and newest_for_release is not None
         and newest_for_release > write.requested
     )
+    current_build_changed = (
+        changes_current
+        and not newer_change_landed
+        and expected_build_differs(change, current_build(before, change.release))
+    )
+    overtaken = newer_change_landed or current_build_changed
     makes_current = (
         isinstance(change, PublishRelease) and change.make_current and not overtaken
     )
@@ -547,6 +497,7 @@ def _release_order(
         record_committed_at=record_committed_at,
         changes_current=changes_current,
         overtaken=overtaken,
+        current_build_changed=current_build_changed,
         makes_current=makes_current,
         record_commit=record_commit,
     )
@@ -561,11 +512,23 @@ def _checked_record(
 ) -> ReleasesRecord | ReleaseOutcome:
     """Return the record after the change, or the outcome that stops it.
 
-    The change is refused when a newer change overtook a promotion, or when
-    the new record or the commit would break a rule; it stays pending when
-    the checks could not read the files they need.
+    The change is refused when a newer change, or another current build
+    than it expected, overtook a promotion, or when the new record or the
+    commit would break a rule; it stays pending when the checks could not
+    read the files they need.
     """
     change = write.change
+    if order.current_build_changed and isinstance(change, PromoteBuild):
+        reason = current_build_changed_text(
+            change.release,
+            current_build(state.before, change.release),
+            change.expected_current_build,
+        )
+        return _refused(
+            CURRENT_BUILD_CHANGED,
+            f"{reason[0].upper()}{reason[1:]}; request it again, as a new "
+            "request, if it is still wanted.",
+        )
     if order.overtaken and isinstance(change, PromoteBuild):
         return _refused(
             NEWER_CHANGE_LANDED,
@@ -670,7 +633,12 @@ def _commit_release_record(
         # Nothing to write (the build is already current, for example):
         # the Hub would skip an empty commit and answer with its head.
         return _found_unchanged(
-            change, state.head, order.record_commit, current, record
+            repository,
+            change,
+            order.record_commit,
+            ReleaseOutcome(
+                "published", commit=state.head, current=current, record=record
+            ),
         )
     operations = [add_operation(path, local) for path, local in write.new_files.items()]
     operations.append(add_operation(RELEASES_RECORD_PATH, record))
@@ -698,10 +666,13 @@ def _commit_release_record(
             return None
         return _pending(UPLOAD_FAILED)
     note = (
-        _not_made_current(change, after)
+        _not_made_current(
+            change, after, current_build_changed=order.current_build_changed
+        )
         if order.overtaken and isinstance(change, PublishRelease)
         else None
     )
+    # The commit's parent is state.head, whose record the writer read.
     return ReleaseOutcome(
         "published",
         message=note,
@@ -709,31 +680,38 @@ def _commit_release_record(
         committed=True,
         current=current,
         record=record,
+        previous_current=current_build(state.before, release),
     )
 
 
 def _found_unchanged(
+    repository: DatasetRepository,
     change: ReleaseChange,
-    head: str,
     record_commit: str | None,
-    current: str | None,
-    record: bytes,
+    at_head: ReleaseOutcome,
 ) -> ReleaseOutcome:
     """Return the outcome of a change that found ``releases.json`` as it would write it.
 
-    Nothing is committed, so the receipt reports ``main``'s head, except for a
-    promotion or withdrawal with collector provenance: its ``releases-record``
-    submission names the commit that wrote ``releases.json``, never a later
-    head, so its receipt names ``record_commit``, the last commit to change
-    ``releases.json`` at the head, and it stays pending until the Hub reports
-    it, as a publication of an already published build does.
+    Nothing is committed, so the receipt reports ``main``'s head (``at_head``),
+    except for a promotion or withdrawal with collector provenance: its
+    ``releases-record`` submission names the commit that wrote
+    ``releases.json``, never a later head, so its receipt names
+    ``record_commit``, the last commit to change ``releases.json`` at the
+    head, and it stays pending until the Hub reports it, as a publication of
+    an already published build does. Its ``previous_current`` is read at the
+    parent of the commit that made the change (``current_before_change``); a
+    failure to read it leaves the change pending too.
     """
-    commit = head
-    if not isinstance(change, PublishRelease) and change.collector is not None:
-        if record_commit is None:
-            return _pending(REPOSITORY_UNAVAILABLE)
-        commit = record_commit
-    return ReleaseOutcome("published", commit=commit, current=current, record=record)
+    if isinstance(change, PublishRelease) or change.collector is None:
+        return at_head
+    if record_commit is None:
+        return _pending(REPOSITORY_UNAVAILABLE)
+    previous_current = _read_from_hub(
+        current_before_change, repository, change, record_commit
+    )
+    if isinstance(previous_current, ReleaseOutcome):
+        return previous_current
+    return replace(at_head, commit=record_commit, previous_current=previous_current)
 
 
 def _already_published(
@@ -771,8 +749,13 @@ def _already_published(
         )
         commit = repository.last_commit(manifest_path) if same else None
         folder_record = folder_commit_record(repository, change, commit)
-    # Any failure reading either manifest, the commit or its releases.json
-    # leaves the change pending for a retry.
+        previous_current = (
+            None
+            if folder_record is None or commit is None
+            else current_before_commit(repository, release, commit)
+        )
+    # Any failure reading either manifest, the commit, its releases.json or
+    # the one at its parent leaves the change pending for a retry.
     except Exception:  # noqa: BLE001
         return _pending(REPOSITORY_UNAVAILABLE)
     if not same:
@@ -795,4 +778,5 @@ def _already_published(
         commit=commit,
         current=entry.current,
         record=folder_record,
+        previous_current=previous_current,
     )

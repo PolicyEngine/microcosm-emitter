@@ -114,7 +114,13 @@ def emitter_with_hub(tmp_path):
     from microcosm_emitter_interface.client import EmitterClient
     from microcosm_emitter_interface.transport import SocketTransport
 
-    hub = FakeHuggingFaceApi(whoami={"auth": {"accessToken": {"role": "write"}}})
+    hub = FakeHuggingFaceApi(
+        whoami={
+            "name": "fixture-member",
+            "auth": {"accessToken": {"role": "write"}},
+            "orgs": [{"name": "policyengine", "roleInOrg": "write"}],
+        }
+    )
     hub.create_repository(STAGING_REPOSITORY)
     hub.create_repository(PRIVATE_REPOSITORY)
     runtime_directory = Path(tempfile.mkdtemp(prefix="pe-stage-", dir="/tmp"))

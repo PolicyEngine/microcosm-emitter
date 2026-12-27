@@ -39,7 +39,10 @@ from microcosm_emitter.huggingface.service.requests import (
 )
 from microcosm_emitter.huggingface.service.run_files import commit_run_files
 from microcosm_emitter.submissions.planning import (
+    PREVIOUS_CURRENT_FILE,
     is_publication,
+    makes_current,
+    previous_current_file,
     wants_releases_record,
 )
 from microcosm_emitter_interface.bundles import STAGED_BUNDLE_DELETION
@@ -74,8 +77,14 @@ DATASET_BUNDLE = "dataset_bundle"
 #: waits for an emitter that has this kind, and is stored as
 #: ``release_change`` once it settles.
 RELEASE_CHANGE_V2 = "release_change_v2"
-#: The two kinds of release-change job, which this emitter treats alike.
-RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2})
+#: A release change that names ``expected_current_build``, which emitter
+#: releases before this kind existed would drop, making the change current
+#: whatever the current build is now. It too waits for an emitter that has
+#: this kind, and is stored as ``release_change`` once it settles, unless it
+#: is a publication kept from current (see ``settled_release_kind``).
+RELEASE_CHANGE_V3 = "release_change_v3"
+#: The kinds of release-change job, which this emitter treats alike.
+RELEASE_CHANGE_KINDS = frozenset({RELEASE_CHANGE, RELEASE_CHANGE_V2, RELEASE_CHANGE_V3})
 SUPPORTED_JOB_KINDS = frozenset(
     {DATASET_BUNDLE, STAGED_BUNDLE_DELETION, *RELEASE_CHANGE_KINDS}
 )
@@ -128,6 +137,8 @@ class LeaseRenewal:
 
 def release_change_kind(request: Mapping[str, Any]) -> str:
     """Return the job kind a release change's queued request is queued under."""
+    if "expected_current_build" in request:
+        return RELEASE_CHANGE_V3
     files = request.get("files")
     adds_report = isinstance(files, list) and any(
         isinstance(item, dict) and item.get("role") == VERIFICATION_REPORT_ROLE
@@ -140,6 +151,42 @@ def release_change_kind(request: Mapping[str, Any]) -> str:
         or (is_publication(request) and wants_releases_record(request))
     )
     return RELEASE_CHANGE_V2 if needs_this_kind else RELEASE_CHANGE
+
+
+def kept_from_current(request: Mapping[str, Any], current: str | None) -> bool:
+    """Whether a publication asked to make its build current, and ``current`` is not it.
+
+    ``current`` is the current build its landing left, as its receipt says.
+    A publication is kept from current when a newer change to ``current``
+    landed first, when the release's current build was not the one it
+    expected, or when it was found already published after another build
+    became current. It did not change ``current``, so no change ordered by
+    request time must follow it.
+    """
+    return makes_current(request) and current != request.get("build")
+
+
+def settled_release_kind(
+    kind: str, request: Mapping[str, Any], result: _JobResult
+) -> str | None:
+    """Return the kind a release change is stored under once it settles, if another.
+
+    A ``release_change_v2`` or ``release_change_v3`` row is stored as
+    ``release_change``, so that earlier emitter releases on the machine list
+    it as a landed change and still order their changes to ``current`` after
+    it. A published ``release_change_v3`` publication kept from current (see
+    ``kept_from_current``) keeps its kind: those releases count every landed
+    publication with ``make_current`` as a change to ``current``, and its
+    request time can be newer than the change that set it, which would make
+    changes requested before it look overtaken.
+    """
+    if (
+        kind == RELEASE_CHANGE_V3
+        and result.status == "published"
+        and kept_from_current(request, result.current)
+    ):
+        return None
+    return RELEASE_CHANGE if kind in {RELEASE_CHANGE_V2, RELEASE_CHANGE_V3} else None
 
 
 @dataclass(frozen=True)
@@ -509,9 +556,7 @@ class HuggingFaceDelivery:
             now=self.clock(),
             committed=result.committed,
             files=result.kept_files,
-            # Once settled it is listed as earlier releases list a landed
-            # change, so they still order their changes after it.
-            settled_kind=RELEASE_CHANGE if job.kind == RELEASE_CHANGE_V2 else None,
+            settled_kind=settled_release_kind(job.kind, job.request, result),
         )
 
     def _deliver_job(self, hub: DatasetRepository, held: HeldLeases) -> bool:
@@ -532,8 +577,14 @@ class HuggingFaceDelivery:
                 and wants_releases_record(job.request)
             ):
                 # Its collector row submits the releases.json at the
-                # receipt's commit, which the writer had in hand.
-                kept_files = {RELEASES_RECORD_PATH: outcome.record}
+                # receipt's commit, which the writer had in hand, with the
+                # current build before the change.
+                kept_files = {
+                    RELEASES_RECORD_PATH: outcome.record,
+                    PREVIOUS_CURRENT_FILE: previous_current_file(
+                        outcome.previous_current
+                    ),
+                }
         elif job.kind == STAGED_BUNDLE_DELETION:
             outcome = self._deletion_outcome(hub, job)
             revision, message = outcome.revision, None
@@ -605,22 +656,26 @@ class HuggingFaceDelivery:
         """Return when each release's newest landed ``current`` change was handed over.
 
         Only the release changes in this machine's queue for ``repository`` that
-        are ``published`` and set ``current`` (see ``sets_current``) count.
+        are ``published`` and set ``current`` (see ``sets_current``) count, and
+        a publication only when it was not kept from current (see
+        ``kept_from_current``), the same rule ``settled_release_kind`` applies.
         """
         newest_requests: dict[str, float] = {}
         landed = [
             item
             for kind in sorted(RELEASE_CHANGE_KINDS)
-            for item in self.queue.requests_with_status(
+            for item in self.queue.jobs_with_status(
                 repository, kind=kind, status="published"
             )
         ]
-        for created_at, request in landed:
+        for created_at, request, receipt in landed:
             try:
                 change = release_change_from_message(request)
             except RequestRefusedError:
                 continue
-            if sets_current(change):
+            if sets_current(change) and not kept_from_current(
+                request, receipt.get("current")
+            ):
                 newest_requests[change.release] = max(
                     newest_requests.get(change.release, created_at), created_at
                 )

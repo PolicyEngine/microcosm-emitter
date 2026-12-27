@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import pytest
+from earlier_interface import NO_EXPECTED_CURRENT_BUILD
 from fake_hugging_face import PRIVATE_REPOSITORY
 
 from microcosm_emitter_interface.bundles import handover_identifier
@@ -57,6 +58,7 @@ def publication(directory: Path, **changes) -> PublishRelease:
         "build": BUILD,
         "release_role": "national_default",
         "make_current": False,
+        "expected_current_build": None,
     }
     arguments.update(changes)
     if "files" not in arguments:
@@ -177,7 +179,10 @@ def test_client_publishes_promotes_and_withdraws_through_the_emitter(
     assert second_receipt["status"] == "published", second_receipt
     promoted = client.promote_build(
         PromoteBuild(
-            repository=PRIVATE_REPOSITORY, release=RELEASE, build=second_build
+            repository=PRIVATE_REPOSITORY,
+            release=RELEASE,
+            build=second_build,
+            expected_current_build=BUILD,
         ),
         wait_seconds=20,
     )
@@ -211,8 +216,13 @@ def test_client_without_the_module_reports_unavailable(tmp_path, in_thread_emitt
 @pytest.mark.parametrize("change", [PromoteBuild, WithdrawBuild])
 def test_each_request_has_its_own_request_id_unless_one_is_given(change, tmp_path):
     """A new request object is a new request; resending one is a retry."""
-    first = change(repository=PRIVATE_REPOSITORY, release=RELEASE, build=BUILD)
-    second = change(repository=PRIVATE_REPOSITORY, release=RELEASE, build=BUILD)
+    expected = {"expected_current_build": None} if change is PromoteBuild else {}
+    first = change(
+        repository=PRIVATE_REPOSITORY, release=RELEASE, build=BUILD, **expected
+    )
+    second = change(
+        repository=PRIVATE_REPOSITORY, release=RELEASE, build=BUILD, **expected
+    )
     assert first.request_id != second.request_id
     assert first.handover_id() != second.handover_id()
     assert first.message()["request_id"] == first.request_id
@@ -221,6 +231,7 @@ def test_each_request_has_its_own_request_id_unless_one_is_given(change, tmp_pat
         release=RELEASE,
         build=BUILD,
         request_id="operator-request-1",
+        **expected,
     )
     assert given.message()["request_id"] == "operator-request-1"
     assert (
@@ -230,6 +241,7 @@ def test_each_request_has_its_own_request_id_unless_one_is_given(change, tmp_pat
             release=RELEASE,
             build=BUILD,
             request_id="operator-request-1",
+            **expected,
         ).handover_id()
     )
 
@@ -251,6 +263,7 @@ def test_a_request_id_must_be_a_safe_identifier(request_id):
             release=RELEASE,
             build=BUILD,
             request_id=request_id,
+            expected_current_build=None,
         )
 
 
@@ -330,6 +343,7 @@ def test_a_build_file_named_as_the_report_must_have_the_report_role(tmp_path):
 
 
 def test_a_promotion_without_report_or_reason_keeps_its_message_and_hand_over_id():
+    """A promotion from an earlier interface release, without the newer keys."""
     (fixture,) = [
         fixture
         for fixture in protocol_fixtures(1)
@@ -340,6 +354,7 @@ def test_a_promotion_without_report_or_reason_keeps_its_message_and_hand_over_id
         "release": "fixture-release",
         "build": "fixture-build",
         "request_id": "fixture-request",
+        **NO_EXPECTED_CURRENT_BUILD,
     }
     plain = PromoteBuild(**reference)
     described = PromoteBuild(
@@ -408,6 +423,7 @@ def test_a_forced_reason_must_be_one_short_line(reason, message):
             release=RELEASE,
             build=BUILD,
             forced_reason=reason,
+            expected_current_build=None,
         )
 
 
@@ -439,6 +455,7 @@ def test_a_promotion_names_its_report_by_a_lowercase_sha256(digest):
             release=RELEASE,
             build=BUILD,
             verification_report_sha256=digest,
+            expected_current_build=None,
         )
 
 
@@ -447,4 +464,26 @@ def test_the_report_path_is_in_the_build_folder():
 
     assert report_path(RELEASE, BUILD) == (
         f"releases/{RELEASE}/{BUILD}/verification_report.json"
+    )
+
+
+@pytest.mark.parametrize(
+    "expected", ["two/parts", "", 7], ids=["path", "empty", "not-a-string"]
+)
+def test_an_expected_current_build_is_a_build_identifier_or_none(tmp_path, expected):
+    message = f"expected_current_build must match {SAFE_IDENTIFIER.pattern}."
+    with pytest.raises(ValueError, match=re.escape(message)):
+        publication(tmp_path, expected_current_build=expected)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        PromoteBuild(
+            repository=PRIVATE_REPOSITORY,
+            release=RELEASE,
+            build=BUILD,
+            expected_current_build=expected,
+        )
+    assert (
+        publication(tmp_path, expected_current_build=None).message()[
+            "expected_current_build"
+        ]
+        is None
     )

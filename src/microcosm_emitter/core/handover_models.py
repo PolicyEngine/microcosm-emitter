@@ -96,9 +96,11 @@ class HandoverFile(HandoverModel):
     The build may rewrite such a file at once (Microcosm rewrites its build
     manifest, checksum listing and build record right after staging), so the
     delivery uploads these bytes instead of reading the file again. A
-    described promotion's or withdrawal's row is the ``releases.json`` its
-    change wrote, kept when the change landed for its collector row. The rows
-    are deleted once every destination of the hand-over has settled.
+    described promotion, withdrawal or publication made current has two rows
+    kept when its change landed, for its collector row: the ``releases.json``
+    its change wrote, and ``collector/previous_current.json``, the release's
+    current build before the change. The rows are deleted once every
+    destination of the hand-over has settled.
     """
 
     __tablename__ = "handover_files"

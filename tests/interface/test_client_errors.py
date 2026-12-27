@@ -365,6 +365,7 @@ def test_unconvertible_release_arguments_report_failure(running):
         build="fixture-build",
         release_role="national_default",
         make_current=True,
+        expected_current_build=None,
         files=(
             ReleaseFile(
                 name="release_manifest.json",
