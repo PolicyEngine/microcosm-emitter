@@ -7,3 +7,4 @@ dist/
 .coverage
 .collector/
 .test-artifacts/
+.hypothesis/

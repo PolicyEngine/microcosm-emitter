@@ -80,6 +80,7 @@ class TelemetryModule:
         try:
             self.delivery = CollectorDelivery(
                 self.spool,
+                self.registration,
                 session=session,
                 # Empty settings count as unset, as configured_collector_origin
                 # treats them, so the delivery and the session agree.
@@ -117,7 +118,13 @@ class TelemetryModule:
             self.lifecycle = state
 
     def tick(self, now: float) -> None:
-        """Do the periodic work: a heartbeat, pruning and one delivery pass.
+        """Do the periodic work: a heartbeat, pruning and delivery.
+
+        Delivery sends this run's events. Before that, unless the run has finished,
+        it may send a batch that another build left in the queue, when
+        ``CollectorDelivery.flush_another_run`` allows one. Shutdown waits
+        for the tick in progress, and this order means that nothing follows this
+        run's own upload in it.
 
         ``now`` is a ``time.monotonic()`` reading, which stops while the
         machine sleeps. Each tick samples the build's processes and checks the
@@ -152,7 +159,9 @@ class TelemetryModule:
                 self._next_heartbeat = now + self.heartbeat_seconds
         # Network I/O must never hold the lock used by local message handling.
         self.spool.prune_if_due()
-        self.delivery.flush_once()
+        if not self.lifecycle.finished:
+            self.delivery.flush_another_run()
+        self.delivery.flush_own_run()
 
     def parent_exited(self) -> None:
         """Fail an unfinished run because the build process exited unexpectedly."""
@@ -168,15 +177,19 @@ class TelemetryModule:
                 )
 
     def close(self, deadline: float) -> None:
-        """Deliver queued events until ``deadline``, then close the event queue.
+        """Deliver this run's events until ``deadline``, then close the event queue.
 
         ``deadline`` is a ``time.monotonic()`` value. Delivery stops earlier when
-        nothing is left to deliver or when this emitter cannot deliver anything.
+        none of this run's events are left to deliver or when this emitter cannot
+        deliver them. No other build's events are sent from here.
         """
         try:
             if self.delivery is not None:
-                while time.monotonic() < deadline and self.spool.has_deliverable():
-                    if not self.delivery.flush_once():
+                while time.monotonic() < deadline and self.spool.has_deliverable(
+                    str(self.registration["run_id"]),
+                    str(self.registration["producer_id"]),
+                ):
+                    if not self.delivery.flush_own_run():
                         if self.delivery.waiting_for_credential:
                             # Nothing more can be delivered from here.
                             break

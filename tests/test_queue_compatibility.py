@@ -59,7 +59,8 @@ def test_current_microcosm_queue_is_preserved(tmp_path, monkeypatch):
         spool.acknowledge(
             [entry["event_id"] for entry in spool.batch(run_id, "pending-producer")]
         )
-        assert not spool.has_deliverable()
+        for producer in ("pending-producer", "local-producer"):
+            assert not spool.has_deliverable(run_id, producer)
         assert spool.has_pending()
     finally:
         spool.close()

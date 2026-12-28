@@ -76,7 +76,8 @@ def test_multiple_producers_and_local_only_survive_reopening(tmp_path):
     assert spool.batch("fixture-run", "one")[0]["sequence"] == 1
     two = spool.batch("fixture-run", "two")
     spool.acknowledge([event["event_id"] for event in two])
-    assert not spool.has_deliverable()
+    for producer in ("one", "two"):
+        assert not spool.has_deliverable("fixture-run", producer)
     assert spool.has_pending()
     assert set(inspect(spool._engine).get_table_names()) == {
         "alembic_version",

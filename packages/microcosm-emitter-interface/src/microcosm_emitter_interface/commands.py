@@ -179,7 +179,7 @@ class EventQueueRun:
     """One run in an emitter's event queue file, as ``status`` prints it.
 
     ``reason`` is the run's ``local_only_reason``: why a ``local_only`` run
-    is excluded from upload, or why a ``pending`` one waits.
+    is excluded from upload, or why a ``pending`` one last waited.
     ``undelivered_events`` counts the run's events the file still holds; the
     emitter also prunes events it never delivered, so 0 means none are
     held, not that every event was delivered.
