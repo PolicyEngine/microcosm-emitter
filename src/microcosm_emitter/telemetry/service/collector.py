@@ -16,6 +16,7 @@ from microcosm_emitter.core.auth import (
     SessionResult,
     UnreadableLoginError,
     _http_post,
+    _request_body,
     huggingface_token,
 )
 from microcosm_emitter.core.collector_origin import resolve_collector_origin
@@ -26,6 +27,7 @@ from microcosm_emitter.core.constants import (
     LOCAL_ONLY_REJECTED_COLLECTOR_AUTHORIZATION,
     LOCAL_ONLY_REJECTED_CREDENTIAL,
     LOCAL_ONLY_REJECTED_REGISTRATION,
+    MAX_EVENTS_REQUEST_BYTES,
     MAX_RETRY_SECONDS,
     NO_CREDENTIAL_MESSAGE,
     PENDING_GIVEN_TOKEN_EXPIRED,
@@ -40,7 +42,10 @@ from microcosm_emitter.core.constants import (
 from microcosm_emitter.core.http_status import is_permanent_client_error
 from microcosm_emitter.telemetry.constants import (
     LOCAL_ONLY_REJECTED_EVENTS,
+    MISSING_REGISTERED_RUN_MESSAGE,
     REJECTED_EVENTS_MESSAGE,
+    REJECTED_REGISTRATION_MESSAGE,
+    REJECTED_RUN_USER_MESSAGE,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +62,24 @@ _UNUSABLE_GIVEN_TOKEN_REASONS: dict[SessionResult, str] = {
     "token_expired": PENDING_GIVEN_TOKEN_EXPIRED,
     "token_rejected": PENDING_GIVEN_TOKEN_REJECTED,
 }
+
+
+_EVENTS_ENVELOPE_BYTES = len(_request_body({"events": []}))
+
+
+def _events_fitting_request(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the longest prefix that fits in one events request.
+
+    Always send the first event, even if only the collector can decide
+    whether to accept an oversized event on its own.
+    """
+    size = _EVENTS_ENVELOPE_BYTES
+    for index, event in enumerate(events):
+        # Each event after the first also needs a comma.
+        size += len(_request_body(event)) + (1 if index else 0)
+        if index and size > MAX_EVENTS_REQUEST_BYTES:
+            return events[:index]
+    return events
 
 
 def _registration_key(registration: Mapping[str, Any]) -> str:
@@ -134,7 +157,9 @@ class CollectorDelivery:
         self, registration: Mapping[str, Any], run_id: str, token: str
     ) -> bool:
         """Send the run's next batch of events; return whether it was accepted."""
-        events = self.spool.batch(run_id, str(registration["producer_id"]))
+        events = _events_fitting_request(
+            self.spool.batch(run_id, str(registration["producer_id"]))
+        )
         if not events:
             return False
         try:
@@ -156,12 +181,20 @@ class CollectorDelivery:
             self._make_local_only(
                 registration,
                 LOCAL_ONLY_REJECTED_COLLECTOR_AUTHORIZATION,
+                message=REJECTED_RUN_USER_MESSAGE.format(
+                    request="events", status=int(status)
+                ),
             )
         elif is_permanent_client_error(status):
+            message = (
+                MISSING_REGISTERED_RUN_MESSAGE
+                if status == HTTPStatus.NOT_FOUND
+                else REJECTED_EVENTS_MESSAGE
+            )
             self._make_local_only(
                 registration,
                 LOCAL_ONLY_REJECTED_EVENTS,
-                message=REJECTED_EVENTS_MESSAGE.format(status=int(status)),
+                message=message.format(status=int(status)),
             )
         else:
             self._defer_retry()
@@ -181,9 +214,15 @@ class CollectorDelivery:
             if not self._warned_no_token:
                 print(NO_CREDENTIAL_MESSAGE, file=sys.stderr, flush=True)  # noqa: T201
                 self._warned_no_token = True
-            self._make_local_only(registration, LOCAL_ONLY_MISSING_CREDENTIAL)
+            self._make_local_only(
+                registration, LOCAL_ONLY_MISSING_CREDENTIAL, message=None
+            )
         elif result == "rejected":
-            self._make_local_only(registration, LOCAL_ONLY_REJECTED_CREDENTIAL)
+            self._make_local_only(
+                registration,
+                LOCAL_ONLY_REJECTED_CREDENTIAL,
+                message=REJECTED_CREDENTIAL_MESSAGE,
+            )
         elif result == "unsendable":
             self._make_local_only(
                 registration,
@@ -264,11 +303,17 @@ class CollectorDelivery:
             return True
         if status == HTTPStatus.UNAUTHORIZED:
             self.session.invalidate()
-        elif status in {
-            HTTPStatus.FORBIDDEN,
-            HTTPStatus.CONFLICT,
-        } or is_permanent_client_error(status):
-            self._make_local_only(registration, LOCAL_ONLY_REJECTED_REGISTRATION)
+        elif is_permanent_client_error(status):
+            message = (
+                REJECTED_RUN_USER_MESSAGE.format(
+                    request="registration", status=int(status)
+                )
+                if status == HTTPStatus.FORBIDDEN
+                else REJECTED_REGISTRATION_MESSAGE.format(status=int(status))
+            )
+            self._make_local_only(
+                registration, LOCAL_ONLY_REJECTED_REGISTRATION, message=message
+            )
         else:
             self._defer_retry()
         return False
@@ -278,13 +323,13 @@ class CollectorDelivery:
         registration: Mapping[str, Any],
         reason: str,
         *,
-        message: str = REJECTED_CREDENTIAL_MESSAGE,
+        message: str | None,
     ) -> None:
         run_id = str(registration["run_id"])
         producer_id = str(registration["producer_id"])
         registration_key = _registration_key(registration)
         self.spool.make_local_only(run_id, producer_id, reason)
-        if reason != LOCAL_ONLY_MISSING_CREDENTIAL:
+        if message is not None:
             self._warn_denied(registration_key, message)
 
     def _defer_retry(self) -> None:
